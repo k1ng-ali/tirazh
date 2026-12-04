@@ -10,9 +10,59 @@ from dataclasses import dataclass
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
-from aiogram.types import ChatMemberAdministrator, ChatMemberOwner, LinkPreviewOptions
+from aiogram.types import (
+    BufferedInputFile,
+    ChatMemberAdministrator,
+    ChatMemberOwner,
+    InlineKeyboardMarkup,
+    InputMediaPhoto,
+    LinkPreviewOptions,
+    Message,
+)
+
+from app.telegram.renderer import RenderedPost, RenderModeEnum
 
 logger = logging.getLogger(__name__)
+
+
+class DeliveryError(Exception):
+    """Сообщение не доставлено: пользователь не нажимал /start, заблокировал бота и т.п."""
+
+
+class ReplaceNeededError(Exception):
+    """Сообщение нельзя отредактировать на месте (сменился тип), нужно отправить заново."""
+
+
+@dataclass(frozen=True)
+class SentMessage:
+    message_id: int
+    # file_id загруженной картинки — чтобы не загружать её повторно
+    photo_file_id: str | None = None
+
+
+def _link_preview(rendered: RenderedPost) -> LinkPreviewOptions:
+    if rendered.mode == RenderModeEnum.text_with_image_preview:
+        return LinkPreviewOptions(url=rendered.image_url, prefer_large_media=True, show_above_text=True)
+    return LinkPreviewOptions(is_disabled=True)
+
+
+def _photo(rendered: RenderedPost, photo_bytes: bytes | None):
+    if photo_bytes is not None:
+        return BufferedInputFile(photo_bytes, filename="image")
+    if rendered.image_file_id:
+        return rendered.image_file_id
+    return rendered.image_url
+
+
+def _sent(message: Message | bool) -> SentMessage | None:
+    if not isinstance(message, Message):
+        return None
+    file_id = message.photo[-1].file_id if message.photo else None
+    return SentMessage(message_id=message.message_id, photo_file_id=file_id)
+
+
+def _not_modified(exc: TelegramBadRequest) -> bool:
+    return "message is not modified" in str(exc).lower()
 
 
 @dataclass(frozen=True)
@@ -76,6 +126,99 @@ class TelegramGateway:
             logger.info("notify failed user=%s: %s", telegram_user_id, exc)
             return False
         return True
+
+    # ─── Отрисованный пост (превью, позже — публикация) ───────────────────────
+
+    async def send_rendered(
+        self,
+        chat_id: int,
+        rendered: RenderedPost,
+        reply_markup: InlineKeyboardMarkup | None = None,
+        photo_bytes: bytes | None = None,
+    ) -> SentMessage:
+        try:
+            if rendered.mode == RenderModeEnum.photo:
+                message = await self.bot.send_photo(
+                    chat_id=chat_id,
+                    photo=_photo(rendered, photo_bytes),
+                    caption=rendered.html or None,
+                    reply_markup=reply_markup,
+                )
+            else:
+                message = await self.bot.send_message(
+                    chat_id=chat_id,
+                    text=rendered.html,
+                    link_preview_options=_link_preview(rendered),
+                    reply_markup=reply_markup,
+                )
+        except (TelegramForbiddenError, TelegramBadRequest) as exc:
+            raise DeliveryError(str(exc)) from exc
+        return _sent(message)
+
+    async def edit_rendered(
+        self,
+        chat_id: int,
+        message_id: int,
+        rendered: RenderedPost,
+        reply_markup: InlineKeyboardMarkup | None = None,
+        photo_bytes: bytes | None = None,
+    ) -> SentMessage:
+        """
+        Правка на месте. ReplaceNeededError — если сообщение другого типа
+        (было фото, стал текст) или его уже нельзя править.
+        """
+        try:
+            if rendered.mode != RenderModeEnum.photo:
+                message = await self.bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=rendered.html,
+                    link_preview_options=_link_preview(rendered),
+                    reply_markup=reply_markup,
+                )
+            elif photo_bytes is not None:
+                message = await self.bot.edit_message_media(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    media=InputMediaPhoto(
+                        media=_photo(rendered, photo_bytes), caption=rendered.html or None, parse_mode="HTML"
+                    ),
+                    reply_markup=reply_markup,
+                )
+            else:
+                message = await self.bot.edit_message_caption(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    caption=rendered.html or None,
+                    reply_markup=reply_markup,
+                )
+        except TelegramForbiddenError as exc:
+            raise DeliveryError(str(exc)) from exc
+        except TelegramBadRequest as exc:
+            if _not_modified(exc):
+                return SentMessage(message_id=message_id)
+            raise ReplaceNeededError(str(exc)) from exc
+        return _sent(message) or SentMessage(message_id=message_id)
+
+    async def edit_markup(
+        self, chat_id: int, message_id: int, reply_markup: InlineKeyboardMarkup | None
+    ) -> None:
+        try:
+            await self.bot.edit_message_reply_markup(
+                chat_id=chat_id, message_id=message_id, reply_markup=reply_markup
+            )
+        except TelegramBadRequest as exc:
+            if not _not_modified(exc):
+                logger.info("editMessageReplyMarkup failed chat=%s msg=%s: %s", chat_id, message_id, exc)
+        except TelegramForbiddenError as exc:
+            logger.info("editMessageReplyMarkup forbidden chat=%s: %s", chat_id, exc)
+
+    async def discard_message(self, chat_id: int, message_id: int) -> None:
+        """Удалить сообщение; если нельзя (старше 48 часов) — хотя бы убрать кнопки."""
+        try:
+            await self.bot.delete_message(chat_id=chat_id, message_id=message_id)
+        except (TelegramBadRequest, TelegramForbiddenError):
+            await self.edit_markup(chat_id=chat_id, message_id=message_id, reply_markup=None)
 
     async def leave_chat(self, chat_id: int) -> None:
         try:

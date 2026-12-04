@@ -42,6 +42,12 @@ class ConflictError(DomainError):
     code = "conflict"
 
 
+class StalePreviewError(ConflictError):
+    """Нажата кнопка превью старой ревизии: пост с тех пор правили."""
+
+    code = "stale_preview"
+
+
 class InvalidInputError(DomainError):
     """Вход не прошёл проверку: длина, разметка, время в прошлом."""
 
