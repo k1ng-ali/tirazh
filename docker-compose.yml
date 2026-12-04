@@ -1,0 +1,66 @@
+name: tg-post-publisher
+
+# ─── Локальная разработка ──────────────────────────────────────────────────────
+# Только БД:                    docker compose up -d db
+# Всё (БД, миграции, API, бот): docker compose up -d --build
+# Бот работает через long polling: не запускайте второй экземпляр с тем же токеном.
+# Воркер планировщика и reverse proxy добавятся на шагах 5 и 8.
+
+x-backend: &backend
+  build: .
+  env_file:
+    - .env
+  environment:
+    DB_HOST: db
+    DB_PORT: 5432
+  volumes:
+    - .:/app
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${DB_USER}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_DB: ${DB_NAME}
+    ports:
+      # На хосте порт из DB_PORT (.env), внутри сети compose — всегда 5432
+      - "127.0.0.1:${DB_PORT:-5450}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      retries: 5
+      timeout: 5s
+    volumes:
+      - db-data:/var/lib/postgresql/data
+
+  # Миграции один раз перед стартом приложения и бота
+  migrate:
+    <<: *backend
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+    command: alembic upgrade head
+
+  app:
+    <<: *backend
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:8030:8000"
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+
+  bot:
+    <<: *backend
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    command: python -m app.bot
+
+volumes:
+  db-data:

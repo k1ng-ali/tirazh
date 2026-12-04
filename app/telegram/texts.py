@@ -1,0 +1,89 @@
+"""
+Тексты бота (HTML). Названия каналов всегда экранируются.
+"""
+
+from html import escape
+
+from app.enums.channel import ImportOutcomeEnum
+from app.telegram.gateway import MemberRights
+
+# ─── /start и справка ─────────────────────────────────────────────────────────
+
+START_ALLOWED = (
+    "Привет! Я публикую в ваши каналы посты, которые пишет ИИ-ассистент.\n\n"
+    "<b>Как подключить канал:</b> добавьте меня в канал администратором с правом "
+    "публикации сообщений — кнопка ниже.\n\n"
+    "<b>Примеры стиля:</b> перешлите мне старые посты канала, я сохраню их, "
+    "чтобы ИИ писал в том же стиле."
+)
+
+START_NOT_ALLOWED = "Сервис пока работает в закрытом режиме. Доступ скоро откроется."
+
+HELP = (
+    "Я принимаю только пересланные посты из подключённых каналов — сохраняю их как "
+    "примеры стиля. Посты пишет ИИ-ассистент через коннектор, превью придут сюда."
+)
+
+ADD_TO_CHANNEL_BUTTON = "➕ Добавить в канал"
+
+
+# ─── Привязка канала ──────────────────────────────────────────────────────────
+
+
+def _bot_rights_warnings(bot_rights: MemberRights) -> list[str]:
+    warnings = []
+    if not bot_rights.can_post:
+        warnings.append("⚠️ У меня нет права публиковать сообщения — включите его в настройках админа.")
+    if not bot_rights.can_edit:
+        warnings.append("⚠️ Нет права редактировать сообщения — не смогу исправлять опубликованные посты.")
+    return warnings
+
+
+def channel_linked(title: str, bot_rights: MemberRights, actor_rights: MemberRights, is_new: bool) -> str:
+    head = "✅ Канал «{}» подключён." if is_new else "🔄 Права в канале «{}» обновлены."
+    lines = [head.format(escape(title))]
+    lines += _bot_rights_warnings(bot_rights)
+    if not actor_rights.can_post:
+        lines.append(
+            "⚠️ У вас самого нет права публикации в этом канале — публиковать от вашего имени не буду."
+        )
+    if bot_rights.can_post and actor_rights.can_post:
+        lines.append("Можно писать посты через ИИ-ассистента.")
+    return "\n".join(lines)
+
+
+def bot_rights_changed(title: str, bot_rights: MemberRights) -> str:
+    lines = [f"🔄 Мои права в канале «{escape(title)}» изменились."]
+    lines += _bot_rights_warnings(bot_rights) or ["Публиковать и редактировать могу."]
+    return "\n".join(lines)
+
+
+def bot_removed(title: str) -> str:
+    return (
+        f"⛔️ Меня убрали из канала «{escape(title)}» или сняли права администратора. "
+        "Публиковать туда больше не могу."
+    )
+
+
+def actor_not_admin(title: str) -> str:
+    return (
+        f"Не смог подключить канал «{escape(title)}»: вы не администратор этого канала " "по данным Telegram."
+    )
+
+
+# ─── Импорт пересланных постов ────────────────────────────────────────────────
+
+
+def import_result(outcome: ImportOutcomeEnum, channel_title: str | None) -> str | None:
+    """None — отвечать не нужно (пустое сообщение из альбома и т.п.)."""
+    title = escape(channel_title or "")
+    return {
+        ImportOutcomeEnum.saved: f"💾 Сохранил пост из «{title}» как пример стиля.",
+        ImportOutcomeEnum.duplicate: "Этот пост уже сохранён.",
+        ImportOutcomeEnum.not_linked: (
+            f"Канал «{title}» не подключён. Сначала добавьте меня в него администратором."
+        ),
+        ImportOutcomeEnum.not_member: f"Вы не подключали канал «{title}», не могу сохранить пост.",
+        ImportOutcomeEnum.not_allowed: START_NOT_ALLOWED,
+        ImportOutcomeEnum.empty: None,
+    }[outcome]

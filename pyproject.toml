@@ -1,0 +1,26 @@
+[project]
+name = "tg-post-publisher"
+version = "0.1.0"
+requires-python = ">=3.12"
+
+[tool.black]
+line-length = 110
+target-version = ["py312"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+# E712: в SQLAlchemy-фильтрах сравнение с False/True — норма
+# B008: Depends(...) в аргументах — стандарт FastAPI
+# UP042: enum'ы пишем как class X(str, Enum) — стиль проекта
+ignore = ["E712", "B008", "UP042"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "db: тесты, которым нужен живой PostgreSQL (пропускаются, если его нет)",
+]
