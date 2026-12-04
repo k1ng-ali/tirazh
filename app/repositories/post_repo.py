@@ -1,10 +1,12 @@
 from datetime import datetime
 
-from sqlalchemy import func
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 
 from app.enums.post_source import PostSourceEnum
 from app.enums.post_status import PostStatusEnum
+from app.models.channel import Channel
+from app.models.channel_member import ChannelMember
 from app.models.post import Post
 from app.repositories.base_repo import BaseRepository
 
@@ -12,6 +14,86 @@ _UQ_CHANNEL_MESSAGE = "uq_posts_channel_id_telegram_message_id"
 
 
 class PostRepository(BaseRepository):
+
+    # ─── Посты сервиса ────────────────────────────────────────────────────────
+
+    async def get(self, post_id: int, for_update: bool = False) -> Post | None:
+        stmt = select(Post).where(Post.id == post_id)
+        if for_update:
+            # Переходы статуса — под блокировкой строки (кнопка и ИИ одновременно)
+            stmt = stmt.with_for_update()
+        result = await self.db.execute(stmt.execution_options(populate_existing=True))
+        return result.scalar_one_or_none()
+
+    async def create(
+        self,
+        channel_id: int,
+        author_user_id: int,
+        text: str,
+        image_url: str | None,
+        publish_at: datetime | None,
+    ) -> Post:
+        post = Post(
+            channel_id=channel_id,
+            author_user_id=author_user_id,
+            text=text,
+            image_url=image_url,
+            publish_at=publish_at,
+            source=PostSourceEnum.service.value,
+            status=PostStatusEnum.draft.value,
+            revision=1,
+        )
+        self.db.add(post)
+        await self.db.flush()
+        await self.db.refresh(post)
+        return post
+
+    async def list_for_member(
+        self,
+        user_id: int,
+        channel_id: int | None = None,
+        status: str | None = None,
+        limit: int = 20,
+    ) -> list[tuple[Post, Channel]]:
+        """Посты сервиса в каналах, привязанных к пользователю, — новые сверху."""
+        stmt = (
+            select(Post, Channel)
+            .join(Channel, Channel.id == Post.channel_id)
+            .join(ChannelMember, ChannelMember.channel_id == Channel.id)
+            .where(
+                ChannelMember.user_id == user_id,
+                ChannelMember.revoked_at.is_(None),
+                Post.source == PostSourceEnum.service.value,
+            )
+        )
+        if channel_id is not None:
+            stmt = stmt.where(Post.channel_id == channel_id)
+        if status is not None:
+            stmt = stmt.where(Post.status == status)
+        result = await self.db.execute(stmt.order_by(Post.created_at.desc(), Post.id.desc()).limit(limit))
+        return [(post, channel) for post, channel in result.all()]
+
+    async def list_recent_published(self, channel_id: int, limit: int) -> list[Post]:
+        """Опубликованные посты канала любого источника — контекст для ИИ."""
+        result = await self.db.execute(
+            select(Post)
+            .where(Post.channel_id == channel_id, Post.status == PostStatusEnum.published.value)
+            .order_by(Post.published_at.desc().nulls_last(), Post.id.desc())
+            .limit(limit)
+        )
+        return list(result.scalars().all())
+
+    async def count_created_by(self, author_user_id: int, since: datetime) -> int:
+        result = await self.db.execute(
+            select(func.count(Post.id)).where(
+                Post.author_user_id == author_user_id,
+                Post.source == PostSourceEnum.service.value,
+                Post.created_at >= since,
+            )
+        )
+        return result.scalar() or 0
+
+    # ─── Посты из канала ──────────────────────────────────────────────────────
 
     async def upsert_channel_post(
         self,
