@@ -10,7 +10,7 @@ Telegram, ждёт подтверждения и публикует в кана�
 |---|---|---|
 | 1 | Каркас, конфиг, БД и миграции | ✅ |
 | 2 | Адаптер Telegram, бот на long polling | ✅ |
-| 3 | Доменные сервисы постов и policy-слой | — |
+| 3 | Доменные сервисы постов и policy-слой | ✅ |
 | 4 | Превью и кнопки подтверждения | — |
 | 5 | Планировщик | — |
 | 6 | MCP-сервер (без авторизации) | — |
@@ -63,10 +63,10 @@ docker compose up -d db
 DISABLE_SQLALCHEMY_CEXT=1 uv pip install --python .venv --reinstall-package sqlalchemy --no-binary sqlalchemy "sqlalchemy[asyncio]==2.1.9"
 ```
 
-**Windows с Docker/Hyper-V: `WinError 10013`.** Часть динамических портов
-зарезервирована (`netsh interface ipv4 show excludedportrange protocol=tcp`), и
-создание event loop в Python изредка падает. Тесты устроены так, чтобы создавать
-мало event loop'ов; в контейнерах и на сервере проблемы нет.
+**Windows: `WinError 10013`.** На машине разработки Windows периодически ненадолго
+запрещает создавать сокеты, и создание event loop в Python падает. `tests/conftest.py`
+повторяет попытку с паузой, а тестовая БД создаётся одна на прогон. В контейнерах
+и на сервере проблемы нет.
 
 Black в таком окружении проще запускать в контейнере:
 
@@ -85,11 +85,21 @@ app/
 │   └── errors.py     # доменные исключения (сервисы не бросают HTTPException)
 ├── enums/            # статусы поста, источники, роли, тарифы, итоги привязки/импорта
 ├── models/           # users, channels, channel_members, channel_profiles, posts, post_events
-├── schemas/          # Pydantic: TelegramUserIn
-├── repositories/     # запросы и upsert'ы: user, channel, channel_member, post
-├── services/         # бизнес-логика: user, channel (привязка), channel_post (посты канала, импорт)
+├── schemas/          # Pydantic: посты, каналы, стайлгайд, TelegramUserIn
+├── repositories/     # запросы и upsert'ы: user, channel, channel_member, channel_profile, post, post_event
+├── policy/
+│   ├── channel_policy.py # «можно / нельзя»: канал свой, бот и автор могут публиковать (getChatMember)
+│   ├── rights_cache.py   # кэш прав на 5 минут, сброс по my_chat_member
+│   └── quota.py          # хук лимитов; сейчас — не больше N черновиков в час
+├── services/
+│   ├── post_service.py   # черновик → подтверждение по ревизии → очередь; список и недавние посты
+│   ├── post_state.py     # статусная машина поста
+│   ├── channel_service.py # привязка канала, list_channels с текущим временем, стайлгайд
+│   ├── channel_post_service.py # посты канала и импорт пересланных
+│   └── user_service.py
 ├── telegram/
 │   ├── gateway.py    # адаптер Bot API для сервисов: права, уведомления, выход из канала
+│   ├── formatting.py # проверка и очистка HTML под Telegram, лимиты 4096/1024
 │   └── texts.py      # тексты бота
 ├── bot/
 │   ├── __main__.py   # python -m app.bot — long polling

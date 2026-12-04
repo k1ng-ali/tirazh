@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
 
 from app.models.channel_member import ChannelMember
@@ -28,6 +28,20 @@ class ChannelMemberRepository(BaseRepository):
             .where(ChannelMember.channel_id == channel_id, ChannelMember.revoked_at.is_(None))
         )
         return list(result.scalars().all())
+
+    async def set_can_post(self, user_id: int, channel_id: int, can_post: bool) -> None:
+        await self.db.execute(
+            update(ChannelMember)
+            .where(ChannelMember.user_id == user_id, ChannelMember.channel_id == channel_id)
+            .values(can_post=can_post, verified_at=func.now())
+        )
+
+    async def revoke(self, user_id: int, channel_id: int, at: datetime) -> None:
+        await self.db.execute(
+            update(ChannelMember)
+            .where(ChannelMember.user_id == user_id, ChannelMember.channel_id == channel_id)
+            .values(can_post=False, revoked_at=at)
+        )
 
     async def upsert(
         self,

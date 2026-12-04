@@ -47,6 +47,11 @@ class TelegramGateway:
     def __init__(self, bot: Bot):
         self.bot = bot
 
+    @property
+    def bot_id(self) -> int:
+        """ID бота из токена — для getChatMember по самому боту."""
+        return self.bot.id
+
     async def get_member_rights(self, chat_id: int, user_id: int) -> MemberRights:
         """getChatMember. Чат или пользователь недоступны — прав нет."""
         try:

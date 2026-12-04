@@ -34,6 +34,12 @@ class Settings(BaseSettings):
     # Таймзона новых пользователей (IANA, например Asia/Dushanbe)
     DEFAULT_TIMEZONE: str = "UTC"
 
+    # ─── Лимиты ────────────────────────────────────────────────────────────────
+    # Черновиков в час на пользователя — защита от зацикленного ИИ
+    MAX_DRAFTS_PER_HOUR: int = 30
+    # Сколько секунд помнить права из getChatMember (SPEC: кэш до 5 минут)
+    RIGHTS_CACHE_TTL_SECONDS: int = 300
+
     @field_validator("DEFAULT_TIMEZONE")
     @classmethod
     def _check_timezone(cls, value: str) -> str:
