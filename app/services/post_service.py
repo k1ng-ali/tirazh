@@ -23,7 +23,7 @@ from datetime import UTC, datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.errors import ConflictError, InvalidInputError, NotFoundError
+from app.core.errors import ConflictError, InvalidInputError, NotFoundError, StalePreviewError
 from app.enums.post_event_type import PostEventTypeEnum as E
 from app.enums.post_source import PostSourceEnum
 from app.enums.post_status import PostStatusEnum as S
@@ -37,8 +37,11 @@ from app.repositories.post_repo import PostRepository
 from app.repositories.user_repo import UserRepository
 from app.schemas.post import DraftCreateIn, DraftUpdateIn, PostOut, PostWithWarningsOut, RecentPostOut
 from app.services.post_state import ensure_editable, ensure_transition
+from app.services.preview_service import PreviewService
 from app.telegram.formatting import validate_post_content
 from app.telegram.gateway import TelegramGateway
+from app.telegram.links import post_link
+from app.telegram.preview_keyboard import status_text
 
 RECENT_POSTS_LIMIT = 20
 POST_NOT_FOUND_HINT = "Call list_posts to see your drafts and scheduled posts."
@@ -46,16 +49,6 @@ POST_NOT_FOUND_HINT = "Call list_posts to see your drafts and scheduled posts."
 
 def utcnow() -> datetime:
     return datetime.now(UTC)
-
-
-def post_link(channel: Channel, telegram_message_id: int | None) -> str | None:
-    """Публичная ссылка t.me/<username>/<id> или t.me/c/<id>/<id> для приватного канала."""
-    if telegram_message_id is None:
-        return None
-    if channel.username:
-        return f"https://t.me/{channel.username}/{telegram_message_id}"
-    internal_id = str(channel.telegram_chat_id).removeprefix("-100")
-    return f"https://t.me/c/{internal_id}/{telegram_message_id}"
 
 
 def validate_publish_at(publish_at: datetime | None) -> datetime | None:
@@ -76,8 +69,10 @@ def validate_publish_at(publish_at: datetime | None) -> datetime | None:
 
 
 class PostService:
-    def __init__(self, db: AsyncSession, tg: TelegramGateway):
+    def __init__(self, db: AsyncSession, tg: TelegramGateway, preview: PreviewService | None = None):
+        """preview=None — без превью в личке (тесты логики статусов)."""
         self.db = db
+        self.preview = preview
         self.repo = PostRepository(db=db)
         self.event_repo = PostEventRepository(db=db)
         self.user_repo = UserRepository(db=db)
@@ -94,6 +89,7 @@ class PostService:
 
         formatted = validate_post_content(payload.text, payload.image_url)
         publish_at = validate_publish_at(payload.publish_at)
+        image_bytes = await self._fetch_image(payload.image_url)
 
         post = await self.repo.create(
             channel_id=channel.id,
@@ -104,7 +100,8 @@ class PostService:
         )
         await self._log(post, user, E.created, revision=post.revision)
         await self.db.commit()
-        return PostWithWarningsOut(post=self._out(post, channel), warnings=formatted.warnings)
+        warnings = formatted.warnings + await self._show_preview(post, channel, image_bytes)
+        return PostWithWarningsOut(post=self._out(post, channel), warnings=warnings)
 
     async def update_draft(self, user_id: int, post_id: int, payload: DraftUpdateIn) -> PostWithWarningsOut:
         user, post, channel = await self._load_for_change(user_id, post_id)
@@ -117,9 +114,12 @@ class PostService:
         formatted = validate_post_content(text, image_url)
 
         changes: dict[str, object] = {}
+        image_bytes = None
         if formatted.html != post.text:
             changes["text"] = formatted.html
         if image_url != post.image_url:
+            # Новая картинка проверяется до сохранения: битая ссылка — ошибка сразу
+            image_bytes = await self._fetch_image(image_url)
             changes["image_url"] = image_url
             changes["image_file_id"] = None
         if "publish_at" in fields:
@@ -152,15 +152,16 @@ class PostService:
             post.error = None
         await self._move(post, user, target, E.updated, revision=post.revision, fields=sorted(changes))
         await self.db.commit()
-        return PostWithWarningsOut(post=self._out(post, channel), warnings=formatted.warnings)
+        warnings = formatted.warnings + await self._show_preview(post, channel, image_bytes)
+        return PostWithWarningsOut(post=self._out(post, channel), warnings=warnings)
 
     # ─── Публикация и расписание ──────────────────────────────────────────────
 
-    async def publish_draft(self, user_id: int, post_id: int) -> PostOut:
+    async def publish_draft(self, user_id: int, post_id: int) -> PostWithWarningsOut:
         """Опубликовать как можно скорее (после подтверждения, если оно нужно)."""
         return await self._request_publication(user_id, post_id, publish_at=None)
 
-    async def schedule_draft(self, user_id: int, post_id: int, publish_at: datetime) -> PostOut:
+    async def schedule_draft(self, user_id: int, post_id: int, publish_at: datetime) -> PostWithWarningsOut:
         if publish_at is None:
             raise InvalidInputError("publish_at is required", hint="Use publish_draft to publish right away.")
         return await self._request_publication(user_id, post_id, publish_at=validate_publish_at(publish_at))
@@ -175,7 +176,7 @@ class PostService:
             raise ConflictError("Post is already approved and scheduled")
         ensure_editable(post.status)
         if revision != post.revision:
-            raise ConflictError(
+            raise StalePreviewError(
                 "This preview is outdated: the post was edited after it was sent",
                 hint="Use the buttons under the latest preview.",
             )
@@ -189,6 +190,7 @@ class PostService:
         await self._log(post, user, E.approved, revision=post.revision)
         await self._move(post, user, S.scheduled, E.scheduled, publish_at=post.publish_at.isoformat())
         await self.db.commit()
+        await self._show_preview(post, channel)
         return self._out(post, channel)
 
     async def cancel(self, user_id: int, post_id: int) -> PostOut:
@@ -196,6 +198,7 @@ class PostService:
         ensure_editable(post.status)
         await self._move(post, user, S.cancelled, E.cancelled)
         await self.db.commit()
+        await self._show_preview(post, channel)
         return self._out(post, channel)
 
     # ─── Чтение ───────────────────────────────────────────────────────────────
@@ -235,9 +238,23 @@ class PostService:
             for post in posts
         ]
 
+    async def status_hint(self, user_id: int, post_id: int) -> str:
+        """Короткий статус поста для кнопки превью «ℹ️»."""
+        user = await self._get_user(user_id)
+        post = await self.repo.get(post_id)
+        if post is None:
+            raise NotFoundError("Post not found", hint=POST_NOT_FOUND_HINT)
+        try:
+            await self.policy.get_channel(user_id=user.id, channel_id=post.channel_id)
+        except NotFoundError:
+            raise NotFoundError("Post not found", hint=POST_NOT_FOUND_HINT) from None
+        return status_text(post, user.timezone)
+
     # ─── Внутреннее ───────────────────────────────────────────────────────────
 
-    async def _request_publication(self, user_id: int, post_id: int, publish_at: datetime | None) -> PostOut:
+    async def _request_publication(
+        self, user_id: int, post_id: int, publish_at: datetime | None
+    ) -> PostWithWarningsOut:
         user, post, channel = await self._load_for_change(user_id, post_id)
         ensure_editable(post.status)
         await self.policy.ensure_can_post(user, channel)
@@ -262,7 +279,21 @@ class PostService:
                 publish_at=publish_at.isoformat() if publish_at else None,
             )
         await self.db.commit()
-        return self._out(post, channel)
+        warnings = await self._show_preview(post, channel)
+        return PostWithWarningsOut(post=self._out(post, channel), warnings=warnings)
+
+    async def _fetch_image(self, image_url: str | None) -> bytes | None:
+        if image_url is None or self.preview is None:
+            return None
+        return await self.preview.fetch_image(image_url)
+
+    async def _show_preview(
+        self, post: Post, channel: Channel, image_bytes: bytes | None = None
+    ) -> list[str]:
+        """После commit: превью — не часть транзакции, его сбой не откатывает пост."""
+        if self.preview is None:
+            return []
+        return await self.preview.show(post, channel, image_bytes)
 
     async def _get_user(self, user_id: int) -> User:
         user = await self.user_repo.get(user_id)

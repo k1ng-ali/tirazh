@@ -17,6 +17,7 @@ from app.core.errors import (
     NotFoundError,
     PermissionDeniedError,
     QuotaExceededError,
+    StalePreviewError,
 )
 from app.models import Channel, ChannelMember, Post, PostEvent, User
 from app.policy.rights_cache import rights_cache
@@ -215,7 +216,7 @@ async def test_publish_requires_approval_then_button_schedules_now(owner):
     user, channel, service = owner
     post = await create(service, user, channel)
 
-    waiting = await service.publish_draft(user.id, post.id)
+    waiting = (await service.publish_draft(user.id, post.id)).post
     assert waiting.status == "awaiting_approval"
     assert waiting.is_approved is False
 
@@ -230,7 +231,7 @@ async def test_approve_stale_revision_rejected(owner):
     post = await create(service, user, channel)
     await service.update_draft(user.id, post.id, DraftUpdateIn(text="v2"))
 
-    with pytest.raises(ConflictError, match="outdated"):
+    with pytest.raises(StalePreviewError, match="outdated"):
         await service.approve(user.id, post.id, revision=1, publish_now=True)
     ok = await service.approve(user.id, post.id, revision=2, publish_now=True)
     assert ok.status == "scheduled"
@@ -261,7 +262,7 @@ async def test_schedule_keeps_time_on_approval(owner):
     post = await create(service, user, channel)
     when = future(5)
 
-    waiting = await service.schedule_draft(user.id, post.id, when)
+    waiting = (await service.schedule_draft(user.id, post.id, when)).post
     assert waiting.status == "awaiting_approval"
     approved = await service.approve(user.id, post.id, revision=1, publish_now=False)
     assert approved.publish_at == when.astimezone(UTC).replace(microsecond=approved.publish_at.microsecond)
@@ -282,7 +283,7 @@ async def test_without_require_approval_publish_goes_straight_to_queue(owner, db
     await set_require_approval(db, user, False)
     post = await create(service, user, channel)
 
-    queued = await service.publish_draft(user.id, post.id)
+    queued = (await service.publish_draft(user.id, post.id)).post
     assert queued.status == "scheduled" and queued.is_approved
 
     # Правка в очереди без подтверждения: остаётся в очереди, ревизия новая и подтверждена

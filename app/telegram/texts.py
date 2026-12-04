@@ -4,6 +4,13 @@
 
 from html import escape
 
+from app.core.errors import (
+    ConflictError,
+    DomainError,
+    NotFoundError,
+    PermissionDeniedError,
+    QuotaExceededError,
+)
 from app.enums.channel import ImportOutcomeEnum
 from app.telegram.gateway import MemberRights
 
@@ -87,3 +94,30 @@ def import_result(outcome: ImportOutcomeEnum, channel_title: str | None) -> str 
         ImportOutcomeEnum.not_allowed: START_NOT_ALLOWED,
         ImportOutcomeEnum.empty: None,
     }[outcome]
+
+
+# ─── Превью ───────────────────────────────────────────────────────────────────
+
+PREVIEW_NOW = "✅ Подтверждено — пост уйдёт в канал в ближайшие секунды."
+PREVIEW_AT = "🕒 Подтверждено — пост выйдет в назначенное время."
+PREVIEW_CANCELLED = "❌ Пост отменён."
+PREVIEW_STALE = "Это превью устарело: пост изменили. Используйте кнопки под новым превью."
+PREVIEW_NEED_START = "Сначала нажмите /start."
+
+
+def preview_error(exc: DomainError) -> str:
+    """Ошибка доменного слоя → понятный автору текст во всплывающем окне."""
+    if isinstance(exc, NotFoundError):
+        return "Пост не найден."
+    if isinstance(exc, PermissionDeniedError):
+        return (
+            "Нет прав на публикацию. Проверьте, что вы и бот — администраторы канала "
+            "с правом публиковать сообщения."
+        )
+    if isinstance(exc, QuotaExceededError):
+        return "Лимит тарифа исчерпан, попробуйте позже."
+    if isinstance(exc, ConflictError) and "already approved" in exc.message:
+        return "Пост уже подтверждён."
+    if isinstance(exc, ConflictError):
+        return "Это действие сейчас недоступно для поста."
+    return "Не получилось: " + exc.message
