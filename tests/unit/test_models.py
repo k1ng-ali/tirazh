@@ -12,6 +12,8 @@ def test_metadata_has_mvp_tables():
         "channel_profiles",
         "posts",
         "post_events",
+        "post_media",
+        "media_uploads",
         "oauth_clients",
         "oauth_login_requests",
         "oauth_authorization_codes",
@@ -25,6 +27,9 @@ def test_every_domain_table_is_tenant_scoped():
     for name in ("channel_members", "channel_profiles", "posts"):
         assert "channel_id" in tables[name].c, name
     assert "user_id" in tables["channel_members"].c
+    # Загрузки медиа принадлежат автору, медиа поста — посту
+    assert "user_id" in tables["media_uploads"].c
+    assert "post_id" in tables["post_media"].c
 
 
 def test_post_has_approval_revision_fields():

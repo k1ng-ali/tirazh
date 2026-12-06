@@ -7,6 +7,7 @@ from app.enums.post_source import PostSourceEnum
 from app.enums.post_status import PostStatusEnum
 from app.models.channel import Channel
 from app.models.channel_member import ChannelMember
+from app.models.media import PostMedia
 from app.models.post import Post
 from app.repositories.base_repo import BaseRepository
 
@@ -30,14 +31,14 @@ class PostRepository(BaseRepository):
         channel_id: int,
         author_user_id: int,
         text: str,
-        image_url: str | None,
+        media: list[PostMedia],
         publish_at: datetime | None,
     ) -> Post:
         post = Post(
             channel_id=channel_id,
             author_user_id=author_user_id,
             text=text,
-            image_url=image_url,
+            media=media,
             publish_at=publish_at,
             source=PostSourceEnum.service.value,
             status=PostStatusEnum.draft.value,
@@ -47,6 +48,16 @@ class PostRepository(BaseRepository):
         await self.db.flush()
         await self.db.refresh(post)
         return post
+
+    async def replace_media(self, post: Post, media: list[PostMedia]) -> None:
+        """
+        Заменить медиа поста. Старые строки удаляются отдельным flush: иначе
+        INSERT новых идёт раньше DELETE и нарушает uq (post_id, position).
+        """
+        post.media.clear()
+        await self.db.flush()
+        post.media.extend(media)
+        await self.db.flush()
 
     async def list_for_member(
         self,

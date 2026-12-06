@@ -1,6 +1,7 @@
 from app.models.channel import Channel
 from app.models.channel_member import ChannelMember
 from app.models.channel_profile import ChannelProfile
+from app.models.media import MediaUpload, PostMedia
 from app.models.oauth import OAuthAuthorizationCode, OAuthClient, OAuthLoginRequest, OAuthToken
 from app.models.post import Post
 from app.models.post_event import PostEvent
@@ -10,11 +11,13 @@ __all__ = [
     "Channel",
     "ChannelMember",
     "ChannelProfile",
+    "MediaUpload",
     "OAuthAuthorizationCode",
     "OAuthClient",
     "OAuthLoginRequest",
     "OAuthToken",
     "Post",
     "PostEvent",
+    "PostMedia",
     "User",
 ]

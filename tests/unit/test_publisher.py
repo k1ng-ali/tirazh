@@ -12,10 +12,12 @@ from aiogram.exceptions import (
     TelegramServerError,
 )
 from aiogram.methods import SendMessage
+from aiogram.types import Message
 
 from app.services import publisher_service
 from app.services.publisher_service import PublishError, PublisherService
 from app.telegram.gateway import (
+    UPLOAD_TIMEOUT_SECONDS,
     DeliveryError,
     RetryAfterError,
     SentMessage,
@@ -54,12 +56,69 @@ async def test_send_rendered_wraps_aiogram_errors():
     bot = MagicMock()
     bot.send_message = AsyncMock(side_effect=TelegramRetryAfter(METHOD, "flood", retry_after=3))
     with pytest.raises(RetryAfterError):
-        await TelegramGateway(bot).send_rendered(1, render_post("hi", None, None))
+        await TelegramGateway(bot).send_rendered(1, render_post("hi", None))
 
     bot.send_message = AsyncMock(side_effect=TelegramForbiddenError(METHOD, "bot was kicked"))
     with pytest.raises(DeliveryError) as info:
-        await TelegramGateway(bot).send_rendered(1, render_post("hi", None, None))
+        await TelegramGateway(bot).send_rendered(1, render_post("hi", None))
     assert not isinstance(info.value, TransientDeliveryError)
+
+
+# ─── Видео ────────────────────────────────────────────────────────────────────
+
+
+def video_rendered(file_id=None, url="https://example.com/v.mp4"):
+    from types import SimpleNamespace
+
+    from app.telegram.renderer import render_post
+
+    return render_post("<b>hi</b>", SimpleNamespace(kind="video", url=url, file_id=file_id))
+
+
+@pytest.mark.asyncio
+async def test_send_video_uploads_bytes_and_returns_file_id():
+    from aiogram.types import BufferedInputFile
+
+    bot = MagicMock()
+    message = MagicMock(spec=Message, message_id=9, photo=None)
+    message.video = MagicMock(file_id="vid-file")
+    bot.send_video = AsyncMock(return_value=message)
+
+    sent = await TelegramGateway(bot).send_rendered(1, video_rendered(), media_bytes=b"mp4")
+
+    kwargs = bot.send_video.await_args.kwargs
+    assert isinstance(kwargs["video"], BufferedInputFile)
+    assert kwargs["supports_streaming"] is True and kwargs["caption"] == "<b>hi</b>"
+    # Загрузка файла — с увеличенным таймаутом
+    assert kwargs["request_timeout"] == UPLOAD_TIMEOUT_SECONDS
+    assert sent == SentMessage(message_id=9, file_id="vid-file")
+
+
+@pytest.mark.asyncio
+async def test_send_video_by_file_id_uses_default_timeout():
+    bot = MagicMock()
+    bot.send_video = AsyncMock(return_value=True)
+    await TelegramGateway(bot).send_rendered(1, video_rendered(file_id="vid-file"))
+    kwargs = bot.send_video.await_args.kwargs
+    assert kwargs["video"] == "vid-file" and kwargs["request_timeout"] is None
+
+
+@pytest.mark.asyncio
+async def test_edit_video_replaces_media_or_only_caption():
+    from aiogram.types import InputMediaVideo
+
+    bot = MagicMock()
+    bot.edit_message_media = AsyncMock(return_value=True)
+    bot.edit_message_caption = AsyncMock(return_value=True)
+    gateway = TelegramGateway(bot)
+
+    await gateway.edit_rendered(1, 2, video_rendered(file_id="vid-file"))
+    media = bot.edit_message_media.await_args.kwargs["media"]
+    assert isinstance(media, InputMediaVideo) and media.media == "vid-file" and media.supports_streaming
+
+    await gateway.edit_rendered(1, 2, video_rendered(file_id="vid-file"), keep_media=True)
+    assert bot.edit_message_caption.await_args.kwargs["caption"] == "<b>hi</b>"
+    bot.edit_message_media.assert_awaited_once()
 
 
 # ─── Повторы отправки ─────────────────────────────────────────────────────────
@@ -75,7 +134,7 @@ def make_publisher(send_side_effect) -> tuple[PublisherService, AsyncMock, Async
 
 
 def post_and_channel():
-    post = MagicMock(id=1, text="hi", image_url=None, image_file_id=None, revision=2, approved_revision=2)
+    post = MagicMock(id=1, text="hi", media=[], revision=2, approved_revision=2)
     channel = MagicMock(telegram_chat_id=-100, title="C")
     return post, channel, MagicMock()
 

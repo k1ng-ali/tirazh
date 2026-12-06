@@ -24,6 +24,7 @@ from aiogram.types import (
     ChatMemberOwner,
     InlineKeyboardMarkup,
     InputMediaPhoto,
+    InputMediaVideo,
     LinkPreviewOptions,
     Message,
 )
@@ -31,6 +32,9 @@ from aiogram.types import (
 from app.telegram.renderer import RenderedPost, RenderModeEnum
 
 logger = logging.getLogger(__name__)
+
+# Загрузка видео до 50 МБ идёт дольше обычного запроса (по умолчанию 60 с)
+UPLOAD_TIMEOUT_SECONDS = 300
 
 
 class DeliveryError(Exception):
@@ -71,29 +75,49 @@ class ReplaceNeededError(Exception):
 @dataclass(frozen=True)
 class SentMessage:
     message_id: int
-    # file_id загруженной картинки — чтобы не загружать её повторно
-    photo_file_id: str | None = None
+    # file_id фото или видео из ответа — чтобы не загружать файл повторно
+    file_id: str | None = None
 
 
 def _link_preview(rendered: RenderedPost) -> LinkPreviewOptions:
     if rendered.mode == RenderModeEnum.text_with_image_preview:
-        return LinkPreviewOptions(url=rendered.image_url, prefer_large_media=True, show_above_text=True)
+        return LinkPreviewOptions(url=rendered.media_url, prefer_large_media=True, show_above_text=True)
     return LinkPreviewOptions(is_disabled=True)
 
 
-def _photo(rendered: RenderedPost, photo_bytes: bytes | None):
-    if photo_bytes is not None:
-        return BufferedInputFile(photo_bytes, filename="image")
-    if rendered.image_file_id:
-        return rendered.image_file_id
-    return rendered.image_url
+def _media_file(rendered: RenderedPost, media_bytes: bytes | None):
+    """Байты (первая загрузка), иначе file_id, иначе URL."""
+    if media_bytes is not None:
+        filename = "video.mp4" if rendered.mode == RenderModeEnum.video else "image"
+        return BufferedInputFile(media_bytes, filename=filename)
+    return rendered.file_id or rendered.media_url
+
+
+def _input_media(rendered: RenderedPost, media_bytes: bytes | None) -> InputMediaPhoto | InputMediaVideo:
+    caption = rendered.html or None
+    if rendered.mode == RenderModeEnum.video:
+        return InputMediaVideo(
+            media=_media_file(rendered, media_bytes),
+            caption=caption,
+            parse_mode="HTML",
+            supports_streaming=True,
+        )
+    return InputMediaPhoto(media=_media_file(rendered, media_bytes), caption=caption, parse_mode="HTML")
+
+
+def _timeout(media_bytes: bytes | None) -> int | None:
+    return UPLOAD_TIMEOUT_SECONDS if media_bytes is not None else None
 
 
 def _sent(message: Message | bool) -> SentMessage | None:
     if not isinstance(message, Message):
         return None
-    file_id = message.photo[-1].file_id if message.photo else None
-    return SentMessage(message_id=message.message_id, photo_file_id=file_id)
+    file_id = None
+    if message.photo:
+        file_id = message.photo[-1].file_id
+    elif message.video is not None:
+        file_id = message.video.file_id
+    return SentMessage(message_id=message.message_id, file_id=file_id)
 
 
 def _member_list_inaccessible(exc: TelegramBadRequest) -> bool:
@@ -200,7 +224,7 @@ class TelegramGateway:
         chat_id: int,
         rendered: RenderedPost,
         reply_markup: InlineKeyboardMarkup | None = None,
-        photo_bytes: bytes | None = None,
+        media_bytes: bytes | None = None,
     ) -> SentMessage:
         """
         DeliveryError — постоянная ошибка; TransientDeliveryError — временная
@@ -210,9 +234,19 @@ class TelegramGateway:
             if rendered.mode == RenderModeEnum.photo:
                 message = await self.bot.send_photo(
                     chat_id=chat_id,
-                    photo=_photo(rendered, photo_bytes),
+                    photo=_media_file(rendered, media_bytes),
                     caption=rendered.html or None,
                     reply_markup=reply_markup,
+                    request_timeout=_timeout(media_bytes),
+                )
+            elif rendered.mode == RenderModeEnum.video:
+                message = await self.bot.send_video(
+                    chat_id=chat_id,
+                    video=_media_file(rendered, media_bytes),
+                    caption=rendered.html or None,
+                    supports_streaming=True,
+                    reply_markup=reply_markup,
+                    request_timeout=_timeout(media_bytes),
                 )
             else:
                 message = await self.bot.send_message(
@@ -231,14 +265,18 @@ class TelegramGateway:
         message_id: int,
         rendered: RenderedPost,
         reply_markup: InlineKeyboardMarkup | None = None,
-        photo_bytes: bytes | None = None,
+        media_bytes: bytes | None = None,
+        keep_media: bool = False,
     ) -> SentMessage:
         """
         Правка на месте. ReplaceNeededError — если сообщение другого типа
         (было фото, стал текст) или его уже нельзя править.
+
+        Фото и видео: editMessageMedia меняет файл и подпись разом (превью — файл
+        мог смениться); keep_media=True — только подпись (опубликованный пост).
         """
         try:
-            if rendered.mode != RenderModeEnum.photo:
+            if not rendered.has_media_file:
                 message = await self.bot.edit_message_text(
                     chat_id=chat_id,
                     message_id=message_id,
@@ -246,14 +284,13 @@ class TelegramGateway:
                     link_preview_options=_link_preview(rendered),
                     reply_markup=reply_markup,
                 )
-            elif photo_bytes is not None:
+            elif not keep_media:
                 message = await self.bot.edit_message_media(
                     chat_id=chat_id,
                     message_id=message_id,
-                    media=InputMediaPhoto(
-                        media=_photo(rendered, photo_bytes), caption=rendered.html or None, parse_mode="HTML"
-                    ),
+                    media=_input_media(rendered, media_bytes),
                     reply_markup=reply_markup,
+                    request_timeout=_timeout(media_bytes),
                 )
             else:
                 message = await self.bot.edit_message_caption(

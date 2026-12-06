@@ -3,8 +3,8 @@
 
 - source: service (через сервис) / channel (channel_post) / import (переслан боту)
 - status: статусная машина PostStatusEnum; для source=channel/import — сразу published
-- image_url / image_file_id: исходный URL и file_id после загрузки в Telegram
-- revision: растёт при каждой правке текста, картинки или времени
+- media: медиа поста (PostMedia, SPEC 1.2), грузится вместе с постом
+- revision: растёт при каждой правке текста, медиа или времени
 - approved_revision: какую ревизию подтвердил автор; publish разрешён, только если
   approved_revision == revision (SPEC 1.1, принцип 4)
 - preview_message_id: сообщение-превью в личке автора, правится на месте
@@ -23,10 +23,12 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
 )
+from sqlalchemy.orm import relationship
 
 from app.core.database import Base
 from app.enums.post_source import PostSourceEnum
 from app.enums.post_status import PostStatusEnum
+from app.models.media import PostMedia
 
 
 class Post(Base):
@@ -59,8 +61,14 @@ class Post(Base):
     # ─── Содержимое ───────────────────────────────────────────────────────────
     text = Column(Text, nullable=False, default="", server_default="")
     parse_mode = Column(String, nullable=False, default="HTML", server_default="HTML")
-    image_url = Column(Text, nullable=True)
-    image_file_id = Column(String, nullable=True)
+    # selectin: медиа приходит любым запросом поста — ленивой загрузки в async нет
+    media = relationship(
+        PostMedia,
+        order_by=PostMedia.position,
+        lazy="selectin",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
 
     # ─── Время ────────────────────────────────────────────────────────────────
     publish_at = Column(TIMESTAMP(timezone=True), nullable=True)

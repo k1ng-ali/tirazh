@@ -13,7 +13,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.core.errors import ConflictError, InvalidInputError, PermissionDeniedError
-from app.models import Post, PostEvent
+from app.models import Post, PostEvent, PostMedia
 from app.policy.rights_cache import rights_cache
 from app.repositories.post_repo import PostRepository
 from app.services.post_service import PostService
@@ -50,7 +50,7 @@ async def env(db, tg, images, sleep):
     """(user, channel, post_service, publisher)"""
     user, channel = await link(db, tg)
     tg.notify.reset_mock()  # «канал подключён»
-    preview = PreviewService(db=db, tg=tg, images=images)
+    preview = PreviewService(db=db, tg=tg, fetcher=images)
     posts = PostService(db=db, tg=tg, preview=preview)
     publisher = PublisherService(db=db, tg=tg, preview=preview, sleep=sleep)
     return user, channel, posts, publisher
@@ -178,17 +178,17 @@ async def test_lost_bot_rights_fail_without_sending(env, db, tg):
 async def test_photo_without_file_id_is_downloaded(env, db, tg, images):
     user, channel, posts, publisher = env
     post_id = await approved_now(posts, user, channel, image_url=IMAGE)
-    await db.execute(update(Post).where(Post.id == post_id).values(image_file_id=None))
+    await db.execute(update(PostMedia).where(PostMedia.post_id == post_id).values(file_id=None))
     await db.commit()
     images.fetch.reset_mock()
 
     await publisher.claim_due()
     assert await publisher.publish(post_id) == "published"
 
-    images.fetch.assert_awaited_once_with(IMAGE)
+    images.fetch.assert_awaited_once_with("photo", IMAGE)
     [send] = channel_sends(tg)
     assert send.args[1].mode == RenderModeEnum.photo and send.args[3] == b"png-bytes"
-    assert (await reload(db, post_id)).image_file_id == "file-xyz"
+    assert (await reload(db, post_id)).media[0].file_id == "file-xyz"
 
 
 # ─── Зависшие и параллельные воркеры ──────────────────────────────────────────
@@ -276,6 +276,7 @@ async def test_edit_published_post_edits_channel_message(env, db, tg):
     assert channel_edit.args[1] == message_id
     assert channel_edit.args[2].html == "<b>Fixed</b>"
     assert len(channel_edit.args) == 3  # без кнопок
+    assert channel_edit.kwargs == {"keep_media": True}
     assert (await event_types(db, post_id))[-1] == "edited"
     # Превью обновлено, кнопка-ссылка осталась
     assert buttons(tg.edit_rendered.await_args.args[3])[-1].text == LINK_TEXT
