@@ -1,7 +1,7 @@
 import pytest
 
 from app.core.errors import InvalidInputError
-from app.telegram.formatting import TEXT_LIMIT, sanitize_html, utf16_len, validate_post_content
+from app.telegram.formatting import TEXT_LIMIT, MediaSpec, sanitize_html, utf16_len, validate_post_content
 
 
 def test_allowed_tags_kept():
@@ -75,15 +75,37 @@ def test_validate_empty_post_without_image():
         validate_post_content("  <b> </b> ", None)
 
 
+PHOTO = MediaSpec(kind="photo", url="https://example.com/a.png")
+
+
 def test_validate_image_only_post_ok():
-    assert validate_post_content("", "https://example.com/a.png").length == 0
+    assert validate_post_content("", PHOTO).length == 0
 
 
 def test_validate_bad_image_url():
     with pytest.raises(InvalidInputError):
-        validate_post_content("text", "file:///etc/passwd")
+        validate_post_content("text", MediaSpec(kind="photo", url="file:///etc/passwd"))
 
 
 def test_validate_long_caption_warns():
-    result = validate_post_content("a" * 1500, "https://example.com/a.png")
+    result = validate_post_content("a" * 1500, PHOTO)
     assert any("1024" in warning for warning in result.warnings)
+
+
+@pytest.mark.parametrize(
+    "media",
+    [
+        MediaSpec(kind="video", url="https://example.com/a.mp4"),
+        MediaSpec(kind="video"),
+        # Фото из загрузки: URL нет, превью ссылки невозможно
+        MediaSpec(kind="photo"),
+    ],
+)
+def test_validate_long_caption_rejected_for_video_and_uploads(media):
+    with pytest.raises(InvalidInputError) as exc:
+        validate_post_content("a" * 1025, media)
+    assert "1024" in exc.value.message
+
+
+def test_validate_video_caption_at_limit_ok():
+    assert validate_post_content("a" * 1024, MediaSpec(kind="video")).warnings == []

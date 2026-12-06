@@ -4,38 +4,57 @@ from types import SimpleNamespace
 import pytest
 
 from app.core.errors import InvalidInputError
-from app.telegram.images import ensure_public_host
 from app.telegram.links import post_link
+from app.telegram.media_fetcher import ensure_public_host
 from app.telegram.preview_keyboard import PreviewAction, preview_keyboard, status_text
 from app.telegram.renderer import RenderModeEnum, render_post
 
 # ─── Отрисовка ────────────────────────────────────────────────────────────────
 
 
+def media(kind="photo", url="https://example.com/a.png", file_id=None):
+    return SimpleNamespace(kind=kind, url=url, file_id=file_id)
+
+
 def test_render_post_text_only():
-    rendered = render_post("<b>Hi</b>", None, None)
+    rendered = render_post("<b>Hi</b>", None)
     assert rendered.mode == RenderModeEnum.text
     assert rendered.html == "<b>Hi</b>"
+    assert not rendered.has_media_file
 
 
 def test_render_post_short_text_with_image_is_photo():
-    rendered = render_post("<b>Hi</b>", "https://example.com/a.png", "file-1")
+    rendered = render_post("<b>Hi</b>", media(file_id="file-1"))
     assert rendered.mode == RenderModeEnum.photo
-    assert rendered.image_file_id == "file-1"
+    assert rendered.file_id == "file-1"
+    assert rendered.has_media_file
 
 
 def test_render_post_caption_limit_counts_visible_text():
     # 1024 видимых символа + теги — ещё подпись
-    rendered = render_post("<b>" + "a" * 1024 + "</b>", "https://example.com/a.png", None)
+    rendered = render_post("<b>" + "a" * 1024 + "</b>", media())
     assert rendered.mode == RenderModeEnum.photo
 
 
 def test_render_post_long_text_with_image_uses_link_preview():
-    rendered = render_post("a" * 1025, "https://example.com/a.png", "file-1")
+    rendered = render_post("a" * 1025, media(file_id="file-1"))
     assert rendered.mode == RenderModeEnum.text_with_image_preview
-    assert rendered.image_url == "https://example.com/a.png"
+    assert rendered.media_url == "https://example.com/a.png"
     # file_id в превью ссылки не используется
-    assert rendered.image_file_id is None
+    assert rendered.file_id is None
+    assert not rendered.has_media_file
+
+
+def test_render_post_video_is_video_with_caption():
+    rendered = render_post("<b>Hi</b>", media(kind="video", url=None, file_id="vid-1"))
+    assert rendered.mode == RenderModeEnum.video
+    assert rendered.file_id == "vid-1" and rendered.has_media_file
+
+
+def test_render_post_uploaded_photo_never_uses_link_preview():
+    # У загрузки нет URL — превью ссылки невозможно (длинный текст отсекает валидация)
+    rendered = render_post("a" * 1025, media(url=None, file_id="file-1"))
+    assert rendered.mode == RenderModeEnum.photo
 
 
 # ─── Ссылки ───────────────────────────────────────────────────────────────────

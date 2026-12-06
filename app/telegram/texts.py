@@ -12,6 +12,7 @@ from app.core.errors import (
     QuotaExceededError,
 )
 from app.enums.channel import ImportOutcomeEnum
+from app.enums.media import MediaKindEnum, UploadOutcomeEnum
 from app.telegram.gateway import MemberRights
 
 # ─── /start и справка ─────────────────────────────────────────────────────────
@@ -21,14 +22,17 @@ START_ALLOWED = (
     "<b>Как подключить канал:</b> добавьте меня в канал администратором с правом "
     "публикации сообщений — кнопка ниже.\n\n"
     "<b>Примеры стиля:</b> перешлите мне старые посты канала, я сохраню их, "
-    "чтобы ИИ писал в том же стиле."
+    "чтобы ИИ писал в том же стиле.\n\n"
+    "<b>Фото и видео для постов:</b> пришлите их мне — я отвечу номером медиа, "
+    "по нему ИИ прикрепит файл к посту."
 )
 
 START_NOT_ALLOWED = "Сервис пока работает в закрытом режиме. Доступ скоро откроется."
 
 HELP = (
-    "Я принимаю только пересланные посты из подключённых каналов — сохраняю их как "
-    "примеры стиля. Посты пишет ИИ-ассистент через коннектор, превью придут сюда."
+    "Я принимаю пересланные посты из подключённых каналов — сохраняю их как примеры "
+    "стиля, — а также фото и видео для постов. Посты пишет ИИ-ассистент через "
+    "коннектор, превью придут сюда."
 )
 
 ADD_TO_CHANNEL_BUTTON = "➕ Добавить в канал"
@@ -93,6 +97,26 @@ def import_result(outcome: ImportOutcomeEnum, channel_title: str | None) -> str 
         ImportOutcomeEnum.not_member: f"Вы не подключали канал «{title}», не могу сохранить пост.",
         ImportOutcomeEnum.not_allowed: START_NOT_ALLOWED,
         ImportOutcomeEnum.empty: None,
+    }[outcome]
+
+
+# ─── Загрузка медиа ───────────────────────────────────────────────────────────
+
+UPLOAD_VIDEO_AS_FILE = (
+    "Это видео пришло файлом. Пришлите его как видео (без «Отправить как файл»), "
+    "тогда его можно будет прикрепить к посту."
+)
+
+
+def upload_result(outcome: UploadOutcomeEnum, kind: MediaKindEnum, upload_id: int | None) -> str:
+    what = "Видео" if kind == MediaKindEnum.video else "Фото"
+    icon = "🎬" if kind == MediaKindEnum.video else "🖼"
+    ask = f"Попросите ИИ-ассистента: «сделай пост с медиа #{upload_id}»."
+    return {
+        UploadOutcomeEnum.saved: f"{icon} {what} сохранено — медиа #{upload_id}.\n{ask}",
+        UploadOutcomeEnum.duplicate: f"{icon} {what} уже сохранено — медиа #{upload_id}.\n{ask}",
+        UploadOutcomeEnum.not_registered: "Сначала нажмите /start.",
+        UploadOutcomeEnum.not_allowed: START_NOT_ALLOWED,
     }[outcome]
 
 

@@ -31,6 +31,7 @@ from app.core.errors import DomainError, NotFoundError
 from app.enums.post_event_type import PostEventTypeEnum as E
 from app.enums.post_status import PostStatusEnum as S
 from app.models.channel import Channel
+from app.models.media import PostMedia
 from app.models.post import Post
 from app.models.user import User
 from app.policy.channel_policy import ChannelPolicy
@@ -49,7 +50,7 @@ from app.telegram.gateway import (
     TransientDeliveryError,
 )
 from app.telegram.links import post_link
-from app.telegram.renderer import RenderedPost, RenderModeEnum, render_post
+from app.telegram.renderer import RenderedPost, render_post
 
 logger = logging.getLogger(__name__)
 
@@ -159,15 +160,16 @@ class PublisherService:
             # claim_due это уже проверил; защита на случай ручной правки БД
             raise PublishError("The current revision of the post is not approved")
 
-        rendered = render_post(post.text, post.image_url, post.image_file_id)
-        photo_bytes = await self._photo_bytes(post, rendered)
+        media = post.media[0] if post.media else None
+        rendered = render_post(post.text, media)
+        media_bytes = await self._media_bytes(media, rendered)
 
         transient_failures = 0
         rate_limit_waited = 0.0
         while True:
             try:
                 await self._ensure_rights(author, channel)
-                return await self.tg.send_rendered(channel.telegram_chat_id, rendered, None, photo_bytes)
+                return await self.tg.send_rendered(channel.telegram_chat_id, rendered, None, media_bytes)
             except RetryAfterError as exc:
                 if rate_limit_waited + exc.retry_after > RATE_LIMIT_BUDGET_SECONDS:
                     raise PublishError(f"Telegram rate limit, gave up after waiting: {exc}") from exc
@@ -200,12 +202,12 @@ class PublisherService:
         except DomainError as exc:
             raise PublishError(exc.message + (f". {exc.hint}" if exc.hint else "")) from exc
 
-    async def _photo_bytes(self, post: Post, rendered: RenderedPost) -> bytes | None:
-        """Фото без file_id (превью не дошло) — скачиваем сами, как при превью."""
-        if rendered.mode != RenderModeEnum.photo or post.image_file_id:
+    async def _media_bytes(self, media: PostMedia | None, rendered: RenderedPost) -> bytes | None:
+        """Фото или видео без file_id (превью не дошло) — скачиваем сами, как при превью."""
+        if not rendered.has_media_file or rendered.file_id:
             return None
         try:
-            return await self.preview.fetch_image(post.image_url)
+            return await self.preview.fetch_media(media.kind, media.url)
         except DomainError as exc:
             raise PublishError(exc.message) from exc
 
@@ -216,8 +218,9 @@ class PublisherService:
         post.telegram_message_id = sent.message_id
         post.published_at = utcnow()
         post.error = None
-        if sent.photo_file_id and not post.image_file_id:
-            post.image_file_id = sent.photo_file_id
+        media = post.media[0] if post.media else None
+        if sent.file_id and media is not None and not media.file_id:
+            media.file_id = sent.file_id
         await self._move(post, S.published, E.published, telegram_message_id=sent.message_id)
         await self.db.commit()
         logger.info("Post %s published as message %s", post.id, sent.message_id)

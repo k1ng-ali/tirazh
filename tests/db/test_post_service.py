@@ -325,7 +325,7 @@ async def test_update_can_remove_image(owner):
     user, channel, service = owner
     post = await create(service, user, channel, image_url="https://example.com/a.png")
     result = await service.update_draft(user.id, post.id, DraftUpdateIn(image_url=None))
-    assert result.post.image_url is None and result.post.revision == 2
+    assert result.post.media == [] and result.post.revision == 2
 
 
 async def test_foreign_post_not_found(db, tg):

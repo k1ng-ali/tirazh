@@ -1,5 +1,5 @@
 """
-MCP-сервер Tirazh: 11 инструментов из SPEC («MCP-инструменты MVP»).
+MCP-сервер Tirazh: 12 инструментов из SPEC («MCP-инструменты MVP», 1.2 — list_uploads).
 
 Описания инструментов читает ИИ — от них зависит, правильно ли он пользуется
 сервисом. Поэтому они по-английски, с ограничениями Telegram и порядком вызовов.
@@ -20,9 +20,11 @@ from app.mcp_server import context
 from app.mcp_server.context import mcp_lifespan, tool_scope
 from app.repositories.user_repo import UserRepository
 from app.schemas.channel import ChannelProfileIn, ChannelProfileOut, ChannelProfileWithClockOut, ChannelsOut
+from app.schemas.media import MediaIn, UploadOut
 from app.schemas.post import DraftCreateIn, DraftUpdateIn, PostOut, PostWithWarningsOut, RecentPostOut
 from app.services.channel_service import ChannelService
 from app.services.factory import build_post_service
+from app.services.media_upload_service import MediaUploadService
 from app.services.oauth_service import OAuthProvider
 
 INSTRUCTIONS = """\
@@ -37,9 +39,15 @@ Typical flow:
    If the user requires approval, the post waits for one tap in Telegram; tell the user so.
 
 Post text is Telegram HTML: <b>, <i>, <u>, <s>, <a href="...">, <code>, <pre>, <blockquote>,
-<tg-spoiler>. Use plain newlines, not <p> or <br>. Limits: 4096 characters of visible text,
-1024 if the post has an image and should be sent as a photo with a caption (longer text with an
-image is sent as text with a large image preview on top).
+<tg-spoiler>. Use plain newlines, not <p> or <br>. Limit: 4096 characters of visible text.
+
+A post can have one photo or video (the media field):
+- {"type": "photo", "url": ...} — JPG/PNG/WebP up to 10 MB. Text up to 1024 characters is the
+  photo caption; longer text is sent as text with a large image preview on top.
+- {"type": "video", "url": ...} — MP4 up to 50 MB. The text is the caption: at most 1024 characters.
+- {"upload_id": N} — a photo or video the user sent to the bot in Telegram (any size). When the
+  user says they sent a file to the bot, or mentions "медиа #N", call list_uploads. The text limit
+  is 1024 characters for both photos and videos.
 
 Times are ISO 8601 with an offset. list_channels returns the user's timezone and current time —
 use them to turn "tomorrow at 9" into an exact timestamp.
@@ -89,6 +97,14 @@ PostText = Annotated[
 ]
 PUBLISH_AT_HELP = "ISO 8601 with offset, e.g. 2026-12-05T09:00:00+05:00. Must be in the future."
 PublishAt = Annotated[datetime | None, Field(description=PUBLISH_AT_HELP)]
+Media = Annotated[
+    list[MediaIn] | None,
+    Field(
+        max_length=1,
+        description='At most one item: {"type": "photo"|"video", "url": "..."} or {"upload_id": N} '
+        "(see server instructions for limits).",
+    ),
+]
 
 
 class PostListOut(BaseModel):
@@ -97,6 +113,10 @@ class PostListOut(BaseModel):
 
 class RecentPostsOut(BaseModel):
     posts: list[RecentPostOut]
+
+
+class UploadsOut(BaseModel):
+    uploads: list[UploadOut]
 
 
 class ScheduledOut(PostWithWarningsOut):
@@ -188,9 +208,7 @@ async def create_draft(
     channel_id: ChannelId,
     text: PostText,
     ctx: Context,
-    image_url: Annotated[
-        str | None, Field(description="Direct public link to a JPG, PNG or WebP image up to 10 MB.")
-    ] = None,
+    media: Media = None,
     publish_at: PublishAt = None,
 ) -> PostWithWarningsOut:
     """Create a draft and send its exact preview to the user in the Telegram bot.
@@ -198,7 +216,7 @@ async def create_draft(
     Nothing is published yet. publish_at only proposes a time: the preview offers a button to
     confirm it. Read the returned warnings — the service may have removed unsupported tags.
     """
-    payload = DraftCreateIn(channel_id=channel_id, text=text, image_url=image_url, publish_at=publish_at)
+    payload = DraftCreateIn(channel_id=channel_id, text=text, media=media or [], publish_at=publish_at)
     async with tool_scope(ctx) as scope:
         return await build_post_service(scope.db, scope.tg).create_draft(scope.user_id, payload)
 
@@ -208,8 +226,13 @@ async def update_draft(
     post_id: PostId,
     ctx: Context,
     text: Annotated[str | None, Field(description="New full text in Telegram HTML.")] = None,
-    image_url: Annotated[str | None, Field(description="New image link.")] = None,
-    remove_image: Annotated[bool, Field(description="Remove the image from the post.")] = False,
+    media: Annotated[
+        list[MediaIn] | None,
+        Field(
+            max_length=1, description="New media, replaces the current one. Same format as in create_draft."
+        ),
+    ] = None,
+    remove_media: Annotated[bool, Field(description="Remove the photo or video from the post.")] = False,
     publish_at: PublishAt = None,
 ) -> PostWithWarningsOut:
     """Change a draft (or a scheduled post before it goes out). The preview updates in place.
@@ -220,10 +243,10 @@ async def update_draft(
     fields: dict = {}
     if text is not None:
         fields["text"] = text
-    if remove_image:
-        fields["image_url"] = None
-    elif image_url is not None:
-        fields["image_url"] = image_url
+    if remove_media:
+        fields["media"] = []
+    elif media is not None:
+        fields["media"] = media
     if publish_at is not None:
         fields["publish_at"] = publish_at
     async with tool_scope(ctx) as scope:
@@ -303,8 +326,27 @@ async def cancel_post(post_id: PostId, ctx: Context) -> PostOut:
 async def edit_published_post(post_id: PostId, text: PostText, ctx: Context) -> PostWithWarningsOut:
     """Fix the text of a post already published in the channel. The change is visible to subscribers at once.
 
-    A post sent as a photo keeps its caption limit of 1024 characters; the image can't be changed.
-    Ask the user before editing a published post.
+    A post sent as a photo or video keeps its caption limit of 1024 characters; the media can't be
+    changed. Ask the user before editing a published post.
     """
     async with tool_scope(ctx) as scope:
         return await build_post_service(scope.db, scope.tg).edit_published_post(scope.user_id, post_id, text)
+
+
+# ─── Медиа ────────────────────────────────────────────────────────────────────
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def list_uploads(
+    ctx: Context,
+    limit: Annotated[int, Field(ge=1, le=50, description="How many uploads, newest first.")] = 10,
+) -> UploadsOut:
+    """Photos and videos the user sent to the Telegram bot, newest first.
+
+    The bot answers each upload with "медиа #N" — N is upload_id. Attach one to a post with
+    media=[{"upload_id": N}] in create_draft or update_draft. Uploads have no size limit, unlike
+    links. If the list is empty, ask the user to send the photo or video to the bot.
+    """
+    async with tool_scope(ctx) as scope:
+        uploads = await MediaUploadService(db=scope.db).list_for_user(scope.user_id, limit)
+        return UploadsOut(uploads=uploads)

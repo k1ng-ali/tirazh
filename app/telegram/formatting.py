@@ -147,31 +147,53 @@ def sanitize_html(text: str) -> FormattedText:
     return FormattedText(html="".join(parser.parts).strip(), length=utf16_len(visible), warnings=warnings)
 
 
-def validate_post_content(text: str, image_url: str | None) -> FormattedText:
-    """
-    Текст и картинка поста против лимитов Telegram.
+@dataclass(frozen=True)
+class MediaSpec:
+    """Что важно для проверки текста: вид медиа и есть ли публичная ссылка."""
 
-    С картинкой текст до 1024 символов уходит подписью к фото; длиннее —
-    сообщением с большим превью картинки (SPEC 1.1, «Картинки»).
+    kind: str
+    url: str | None = None
+
+
+def validate_post_content(text: str, media: MediaSpec | None) -> FormattedText:
     """
-    if image_url is not None:
-        if urlparse(image_url).scheme not in {"http", "https"}:
+    Текст и медиа поста против лимитов Telegram (SPEC 1.1 «Картинки», 1.2 «Медиа»).
+
+    - Фото по URL: текст до 1024 — подпись, длиннее — сообщение с большим превью
+      картинки.
+    - Видео и фото из загрузки: только подпись, до 1024 символов.
+    """
+    if media is not None and media.url is not None:
+        if urlparse(media.url).scheme not in {"http", "https"}:
             raise InvalidInputError(
-                "image_url must be an http(s) URL", hint="Pass a public link to a JPG/PNG/WebP image."
+                "Media url must be an http(s) URL", hint="Pass a direct public link to the file."
             )
 
     formatted = sanitize_html(text)
 
-    if formatted.length == 0 and image_url is None:
+    if formatted.length == 0 and media is None:
         raise InvalidInputError("Post is empty", hint="Pass the post text in the text field.")
     if formatted.length > TEXT_LIMIT:
         raise InvalidInputError(
             f"Post text is {formatted.length} characters, Telegram limit is {TEXT_LIMIT}",
             hint="Shorten the post or split it into two posts.",
         )
-    if image_url is not None and formatted.length > CAPTION_LIMIT:
+    if media is None or formatted.length <= CAPTION_LIMIT:
+        return formatted
+
+    if media.kind == "photo" and media.url is not None:
         formatted.warnings.append(
             f"Text is longer than {CAPTION_LIMIT} characters, so it can't be a photo caption: "
             "the post will be published as text with a large image preview above it."
         )
-    return formatted
+        return formatted
+    if media.kind == "photo":
+        raise InvalidInputError(
+            f"Post text is {formatted.length} characters, a photo caption can be at most {CAPTION_LIMIT}",
+            hint=f"Shorten the text to {CAPTION_LIMIT} characters. A longer text needs the image as a "
+            "public url: then it is shown as a large preview above the text.",
+        )
+    raise InvalidInputError(
+        f"Post text is {formatted.length} characters, a video caption can be at most {CAPTION_LIMIT}",
+        hint=f"Shorten the text to {CAPTION_LIMIT} characters, or publish the long text as a separate post.",
+    )

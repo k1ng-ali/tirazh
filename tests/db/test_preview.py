@@ -35,16 +35,21 @@ class PreviewTelegram(FakeTelegram):
         self.discard_message = AsyncMock()
         self.edit_markup = AsyncMock()
 
-    async def _send(self, chat_id, rendered, reply_markup=None, photo_bytes=None):
+    async def _send(self, chat_id, rendered, reply_markup=None, media_bytes=None):
         self.next_id += 1
-        file_id = "file-xyz" if photo_bytes is not None else None
-        return SentMessage(message_id=self.next_id, photo_file_id=file_id)
+        # Как Telegram: у отправленного фото или видео появляется file_id
+        file_id = "file-xyz" if rendered.has_media_file else None
+        return SentMessage(message_id=self.next_id, file_id=file_id)
 
-    async def _edit(self, chat_id, message_id, rendered, reply_markup=None, photo_bytes=None):
+    async def _edit(
+        self, chat_id, message_id, rendered, reply_markup=None, media_bytes=None, keep_media=False
+    ):
         return SentMessage(message_id=message_id)
 
 
 class FakeImages:
+    """MediaFetcher: fetch(kind, url) → байты."""
+
     def __init__(self):
         self.fetch = AsyncMock(return_value=b"png-bytes")
 
@@ -62,7 +67,7 @@ def images() -> FakeImages:
 @pytest_asyncio.fixture
 async def owner(db, tg, images):
     user, channel = await link(db, tg)
-    service = PostService(db=db, tg=tg, preview=PreviewService(db=db, tg=tg, images=images))
+    service = PostService(db=db, tg=tg, preview=PreviewService(db=db, tg=tg, fetcher=images))
     return user, channel, service
 
 
@@ -90,16 +95,18 @@ async def test_photo_is_downloaded_once_and_file_id_saved(owner, tg, images):
     user, channel, service = owner
     result = await create(service, user, channel, image_url=IMAGE)
 
-    images.fetch.assert_awaited_once_with(IMAGE)
+    images.fetch.assert_awaited_once_with("photo", IMAGE)
     assert tg.send_rendered.await_args.args[3] == b"png-bytes"
     post = await service.repo.get(result.post.id)
-    assert post.image_file_id == "file-xyz"
+    assert post.media[0].file_id == "file-xyz"
+    assert result.post.media[0].url == IMAGE
 
-    # Правка текста: картинка уже в Telegram, повторно не скачивается
+    # Правка текста: картинка уже в Telegram, повторно не скачивается, меняется только подпись
     await service.update_draft(user.id, post.id, DraftUpdateIn(text="<b>New</b>"))
     images.fetch.assert_awaited_once()
-    rendered, _, photo_bytes = tg.edit_rendered.await_args.args[2:]
-    assert rendered.image_file_id == "file-xyz" and photo_bytes is None
+    rendered, _, media_bytes = tg.edit_rendered.await_args.args[2:]
+    assert rendered.file_id == "file-xyz" and media_bytes is None
+    assert tg.edit_rendered.await_args.kwargs["keep_media"] is True
 
 
 async def test_broken_image_rejected_before_save(owner, images):

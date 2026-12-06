@@ -16,6 +16,7 @@ Telegram, ждёт подтверждения и публикует в кана�
 | 6 | MCP-сервер (без авторизации) | ✅ |
 | 7 | OAuth + Telegram Login + allowlist | ✅ |
 | 8 | Деплой, webhook, коннектор в Claude | ✅ |
+| 9 | Видео в постах, загрузка медиа боту (SPEC 1.2) | ✅ |
 
 ## Запуск локально
 
@@ -52,10 +53,10 @@ docker compose logs -f worker     # «Scheduler worker started as @...»
 
 ### MCP-сервер
 
-`/mcp` (Streamable HTTP, Python MCP SDK 2.x) — 11 инструментов из SPEC:
+`/mcp` (Streamable HTTP, Python MCP SDK 2.x) — 12 инструментов из SPEC:
 `list_channels`, `get_channel_profile`, `update_channel_profile`, `get_recent_posts`,
 `create_draft`, `update_draft`, `publish_draft`, `schedule_draft`, `list_posts`,
-`cancel_post`, `edit_published_post`. Описания и инструкции сервера написаны для ИИ:
+`cancel_post`, `edit_published_post`, `list_uploads`. Описания и инструкции сервера написаны для ИИ:
 порядок вызовов, разрешённые теги, лимиты, таймзона. Доменная ошибка возвращается
 инструментом как JSON `{"error", "message", "hint"}`.
 
@@ -106,12 +107,21 @@ npx @modelcontextprotocol/inspector   # Streamable HTTP, URL: http://127.0.0.1:8
   время и статус — на кнопках: «Опубликовать сейчас», «Подтвердить на …»,
   «Отменить». После правки превью обновляется на месте; кнопки старой ревизии
   не срабатывают.
-- Картинка: подпись до 1024 символов — фото с подписью; длиннее — текст с большим
-  превью картинки сверху. Картинка скачивается сервисом (только публичные адреса,
-  JPG/PNG/WebP до 10 МБ) и дальше используется по `file_id`.
+- Медиа поста (`post_media`, одно на пост) — фото или видео:
+  - по ссылке: сервис скачивает файл сам (только публичные адреса; фото
+    JPG/PNG/WebP до 10 МБ, видео MP4 до 50 МБ);
+  - загрузкой: автор присылает фото или видео боту в личку, бот отвечает
+    «медиа #N» (`media_uploads`), ИИ берёт номер из `list_uploads` и передаёт
+    `media=[{"upload_id": N}]`. Размер не ограничен — отправка идёт по `file_id`.
+    Видео, присланное файлом, бот не принимает и просит прислать как видео.
+- Фото: подпись до 1024 символов — фото с подписью; длиннее — текст с большим
+  превью картинки сверху (только для фото по ссылке). Видео — `sendVideo`,
+  подпись до 1024 символов. Файл загружается в Telegram один раз (при превью),
+  дальше используется по `file_id`.
 - Правка опубликованного поста (`PostService.edit_published_post`, MCP — шаг 6):
   текст или подпись меняются в канале на месте (нужно право бота «Редактирование
-  сообщений»). Сменить вид сообщения (фото ↔ текст с превью) Telegram не даёт.
+  сообщений»). Сменить вид сообщения (фото ↔ текст с превью) и само медиа
+  нельзя.
 - При `DEV_MODE=true`: `/testdraft [photo|long]` — тестовый черновик в первый
   доступный канал; `/testedit <id> [photo|long|text]` — правка черновика.
 
@@ -194,7 +204,7 @@ app/
 │   ├── database.py   # async engine, сессии, Base с единым именованием ограничений
 │   └── errors.py     # доменные исключения (сервисы не бросают HTTPException)
 ├── enums/            # статусы поста, источники, роли, тарифы, итоги привязки/импорта
-├── models/           # users, channels, channel_members, channel_profiles, posts, post_events, oauth_*
+├── models/           # users, channels, channel_members, channel_profiles, posts, post_media, media_uploads, post_events, oauth_*
 ├── schemas/          # Pydantic: посты, каналы, стайлгайд, TelegramUserIn
 ├── repositories/     # запросы и upsert'ы: user, channel, channel_member, channel_profile, post, post_event, oauth
 ├── policy/
@@ -204,7 +214,8 @@ app/
 ├── services/
 │   ├── post_service.py   # черновик → подтверждение по ревизии → очередь; правка опубликованного; списки
 │   ├── publisher_service.py # публикация из очереди: забор, повторы, failed, зависшие в publishing
-│   ├── preview_service.py # превью в личке: отправка, правка на месте, file_id картинки
+│   ├── preview_service.py # превью в личке: отправка, правка на месте, file_id медиа
+│   ├── media_upload_service.py # фото и видео, присланные боту: «медиа #N», list_uploads
 │   ├── oauth_service.py  # OAuth-провайдер для MCP SDK: клиенты, вход, коды, токены
 │   ├── factory.py        # сборка PostService и PublisherService с превью (бот, воркер, позже MCP)
 │   ├── post_state.py     # статусная машина поста
@@ -213,8 +224,8 @@ app/
 │   └── user_service.py
 ├── telegram/
 │   ├── gateway.py    # адаптер Bot API: права, уведомления, отправка и правка поста; постоянные/временные ошибки
-│   ├── renderer.py   # вид поста: текст / фото с подписью / текст с превью картинки
-│   ├── images.py     # скачивание картинки с защитой от SSRF
+│   ├── renderer.py   # вид поста: текст / фото / видео с подписью / текст с превью картинки
+│   ├── media_fetcher.py # скачивание фото и видео по URL с защитой от SSRF
 │   ├── preview_keyboard.py # кнопки превью, callback data с ревизией
 │   ├── links.py      # ссылка t.me на пост
 │   ├── oidc.py       # вход через Telegram OpenID Connect: ссылка с PKCE, обмен кода, проверка id_token
@@ -226,7 +237,7 @@ app/
 │   ├── dispatcher.py # роутеры + middleware сессии БД
 │   └── handlers/     # start, membership, channel_posts, preview (кнопки), dev (тест-команды), private
 ├── mcp_server/
-│   ├── server.py     # MCPServer и 11 инструментов (описания для ИИ)
+│   ├── server.py     # MCPServer и 12 инструментов (описания для ИИ)
 │   └── context.py    # сессия БД, адаптер Telegram, пользователь из токена, DomainError → ToolError
 ├── worker/
 │   ├── __main__.py   # python -m app.worker — планировщик

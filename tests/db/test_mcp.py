@@ -12,6 +12,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from app.core.config import settings
 from app.mcp_server import context
 from app.mcp_server.server import mcp
+from app.services.media_upload_service import MediaUploadService
+from tests.db.test_media import video_file
 from tests.db.test_post_service import OTHER_TG, OWNER_TG, link, set_require_approval, setup_env  # noqa: F401
 from tests.db.test_preview import PreviewTelegram
 
@@ -29,6 +31,7 @@ TOOLS = {
     "list_posts",
     "cancel_post",
     "edit_published_post",
+    "list_uploads",
 }
 
 
@@ -135,13 +138,29 @@ async def test_schedule_returns_local_time(owner, db):
         assert datetime.fromisoformat(result["publish_at_local"]) == when
 
 
-async def test_remove_image_and_cancel(owner):
+async def test_uploaded_video_attached_by_upload_id(owner, db):
+    _, channel = owner
+    _, saved = await MediaUploadService(db=db).save_from_telegram(OWNER_TG, video_file())
+    async with Client(mcp) as mcp_client:
+        uploads = await call(mcp_client, "list_uploads")
+        assert [item["upload_id"] for item in uploads["uploads"]] == [saved.id]
+
+        created = await call(
+            mcp_client, "create_draft", channel_id=channel.id, text="Clip", media=[{"upload_id": saved.id}]
+        )
+        assert created["post"]["media"] == [{"type": "video", "url": None, "upload_id": saved.id}]
+
+        removed = await call(mcp_client, "update_draft", post_id=created["post"]["id"], remove_media=True)
+        assert removed["post"]["media"] == [] and removed["post"]["revision"] == 2
+
+
+async def test_remove_media_and_cancel(owner):
     _, channel = owner
     async with Client(mcp) as mcp_client:
         created = await call(mcp_client, "create_draft", channel_id=channel.id, text="Post")
         post_id = created["post"]["id"]
         # Нечего менять — сервис предупреждает, ревизия та же
-        same = await call(mcp_client, "update_draft", post_id=post_id, remove_image=True)
+        same = await call(mcp_client, "update_draft", post_id=post_id, remove_media=True)
         assert same["post"]["revision"] == 1 and "Nothing changed." in same["warnings"]
 
         cancelled = await call(mcp_client, "cancel_post", post_id=post_id)

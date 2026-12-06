@@ -4,8 +4,8 @@
 - Отрисовка та же, что и при публикации (app.telegram.renderer).
 - Одно превью на пост: правится на месте; сменился тип сообщения — старое
   удаляется, присылается новое.
-- Картинка скачивается сервисом и загружается в Telegram один раз, дальше
-  используется file_id.
+- Медиа по URL скачивается сервисом и загружается в Telegram один раз, дальше
+  используется file_id (загрузки автора — сразу по file_id).
 - Не доставили превью (автор не нажимал /start) — пост не теряется, ИИ получает
   предупреждение.
 """
@@ -19,40 +19,53 @@ from app.models.channel import Channel
 from app.models.post import Post
 from app.repositories.user_repo import UserRepository
 from app.telegram.gateway import DeliveryError, ReplaceNeededError, TelegramGateway
-from app.telegram.images import ImageFetcher
 from app.telegram.links import post_link
+from app.telegram.media_fetcher import MediaFetcher
 from app.telegram.preview_keyboard import preview_keyboard
-from app.telegram.renderer import RenderModeEnum, render_post
+from app.telegram.renderer import render_post
 
 logger = logging.getLogger(__name__)
 
 
 class PreviewService:
-    def __init__(self, db: AsyncSession, tg: TelegramGateway, images: ImageFetcher | None = None):
+    def __init__(self, db: AsyncSession, tg: TelegramGateway, fetcher: MediaFetcher | None = None):
         self.db = db
         self.tg = tg
-        self.images = images or ImageFetcher()
+        self.fetcher = fetcher or MediaFetcher()
         self.user_repo = UserRepository(db=db)
 
-    async def fetch_image(self, url: str) -> bytes:
-        """InvalidInputError, если картинку не скачать — вызывается до сохранения черновика."""
-        return await self.images.fetch(url)
+    async def fetch_media(self, kind: str, url: str) -> bytes:
+        """InvalidInputError, если файл не скачать — вызывается до сохранения черновика."""
+        return await self.fetcher.fetch(kind, url)
 
-    async def show(self, post: Post, channel: Channel, image_bytes: bytes | None = None) -> list[str]:
-        """Отправить или обновить превью. Возвращает предупреждения для ИИ."""
+    async def show(
+        self,
+        post: Post,
+        channel: Channel,
+        media_bytes: bytes | None = None,
+        media_changed: bool = False,
+    ) -> list[str]:
+        """
+        Отправить или обновить превью. Возвращает предупреждения для ИИ.
+
+        media_changed — медиа поста заменили: превью меняет файл (editMessageMedia),
+        иначе правится только подпись и кнопки.
+        """
         author = await self.user_repo.get(post.author_user_id) if post.author_user_id else None
         if author is None:
             return []
 
-        rendered = render_post(post.text, post.image_url, post.image_file_id)
+        media = post.media[0] if post.media else None
+        rendered = render_post(post.text, media)
         markup = preview_keyboard(
             post, channel, author.timezone, link=post_link(channel, post.telegram_message_id)
         )
 
-        photo_bytes = None
-        if rendered.mode == RenderModeEnum.photo and not post.image_file_id:
+        if not rendered.has_media_file or rendered.file_id:
+            media_bytes = None
+        elif media_bytes is None:
             try:
-                photo_bytes = image_bytes or await self.fetch_image(post.image_url)
+                media_bytes = await self.fetch_media(media.kind, media.url)
             except InvalidInputError as exc:
                 return [f"Preview not sent: {exc.message}"]
 
@@ -61,13 +74,18 @@ class PreviewService:
             if post.preview_message_id is not None:
                 try:
                     sent = await self.tg.edit_rendered(
-                        chat_id, post.preview_message_id, rendered, markup, photo_bytes
+                        chat_id,
+                        post.preview_message_id,
+                        rendered,
+                        markup,
+                        media_bytes,
+                        keep_media=not media_changed and media_bytes is None,
                     )
                 except ReplaceNeededError:
                     await self.tg.discard_message(chat_id, post.preview_message_id)
-                    sent = await self.tg.send_rendered(chat_id, rendered, markup, photo_bytes)
+                    sent = await self.tg.send_rendered(chat_id, rendered, markup, media_bytes)
             else:
-                sent = await self.tg.send_rendered(chat_id, rendered, markup, photo_bytes)
+                sent = await self.tg.send_rendered(chat_id, rendered, markup, media_bytes)
         except DeliveryError as exc:
             logger.info("Preview for post %s not delivered: %s", post.id, exc)
             return [
@@ -76,7 +94,7 @@ class PreviewService:
             ]
 
         post.preview_message_id = sent.message_id
-        if sent.photo_file_id:
-            post.image_file_id = sent.photo_file_id
+        if sent.file_id and rendered.has_media_file:
+            media.file_id = sent.file_id
         await self.db.commit()
         return []
