@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 
 from app.enums.post_source import PostSourceEnum
@@ -92,6 +92,67 @@ class PostRepository(BaseRepository):
             )
         )
         return result.scalar() or 0
+
+    # ─── Планировщик ──────────────────────────────────────────────────────────
+
+    async def claim_due(self, now: datetime, limit: int) -> list[int]:
+        """
+        Атомарно забирает подошедшие посты: scheduled → publishing.
+
+        FOR UPDATE SKIP LOCKED во вложенном SELECT: две транзакции не заберут
+        один пост, а строки, занятые другим воркером, пропускаются без ожидания.
+        Берутся только посты с подтверждённой текущей ревизией.
+        """
+        due = (
+            select(Post.id)
+            .where(
+                Post.status == PostStatusEnum.scheduled.value,
+                Post.source == PostSourceEnum.service.value,
+                Post.publish_at <= now,
+                Post.approved_revision == Post.revision,
+            )
+            .order_by(Post.publish_at, Post.id)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        )
+        stmt = (
+            update(Post)
+            .where(Post.id.in_(due), Post.status == PostStatusEnum.scheduled.value)
+            .values(
+                status=PostStatusEnum.publishing.value,
+                attempts=Post.attempts + 1,
+                updated_at=func.now(),
+            )
+            .returning(Post.id)
+            .execution_options(synchronize_session=False)
+        )
+        result = await self.db.execute(stmt)
+        return sorted(result.scalars().all())
+
+    async def list_stuck_publishing(self, before: datetime, limit: int = 100) -> list[Post]:
+        """Посты, застрявшие в publishing (воркер упал посреди отправки)."""
+        result = await self.db.execute(
+            select(Post)
+            .where(Post.status == PostStatusEnum.publishing.value, Post.updated_at < before)
+            .order_by(Post.id)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True)
+        )
+        return list(result.scalars().all())
+
+    async def delete_channel_copy(self, channel_id: int, telegram_message_id: int) -> None:
+        """
+        Убирает копию нашего же поста, сохранённую из channel_post раньше, чем
+        издатель записал telegram_message_id (иначе — нарушение уникальности).
+        """
+        await self.db.execute(
+            delete(Post).where(
+                Post.channel_id == channel_id,
+                Post.telegram_message_id == telegram_message_id,
+                Post.source == PostSourceEnum.channel.value,
+            )
+        )
 
     # ─── Посты из канала ──────────────────────────────────────────────────────
 

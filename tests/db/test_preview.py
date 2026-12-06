@@ -16,8 +16,8 @@ from tests.db.test_post_service import (
     FakeTelegram,
     link,
     set_require_approval,
-    setup_env,
-)  # noqa: F401
+    setup_env,  # noqa: F401 — autouse-фикстура
+)
 
 pytestmark = [pytest.mark.db, pytest.mark.asyncio]
 

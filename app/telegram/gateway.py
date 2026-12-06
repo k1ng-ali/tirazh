@@ -9,7 +9,15 @@ import logging
 from dataclasses import dataclass
 
 from aiogram import Bot
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.exceptions import (
+    TelegramAPIError,
+    TelegramBadRequest,
+    TelegramEntityTooLarge,
+    TelegramForbiddenError,
+    TelegramNetworkError,
+    TelegramRetryAfter,
+    TelegramServerError,
+)
 from aiogram.types import (
     BufferedInputFile,
     ChatMemberAdministrator,
@@ -26,7 +34,34 @@ logger = logging.getLogger(__name__)
 
 
 class DeliveryError(Exception):
-    """Сообщение не доставлено: пользователь не нажимал /start, заблокировал бота и т.п."""
+    """
+    Сообщение не доставлено. Сам DeliveryError — постоянная ошибка: пользователь
+    не нажимал /start, бот удалён из канала, чат не найден, плохой запрос.
+    Повтор не поможет.
+    """
+
+
+class TransientDeliveryError(DeliveryError):
+    """Временная ошибка: сеть, 5xx Telegram. Можно повторить позже."""
+
+
+class RetryAfterError(TransientDeliveryError):
+    """429 Too Many Requests: повторить через retry_after секунд."""
+
+    def __init__(self, message: str, retry_after: float):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def _delivery_error(exc: TelegramAPIError) -> DeliveryError:
+    """Ошибка Telegram → постоянная или временная ошибка доставки."""
+    if isinstance(exc, TelegramRetryAfter):
+        return RetryAfterError(str(exc), retry_after=exc.retry_after)
+    if isinstance(exc, TelegramEntityTooLarge):
+        return DeliveryError(str(exc))
+    if isinstance(exc, TelegramNetworkError | TelegramServerError):
+        return TransientDeliveryError(str(exc))
+    return DeliveryError(str(exc))
 
 
 class ReplaceNeededError(Exception):
@@ -103,18 +138,23 @@ class TelegramGateway:
         return self.bot.id
 
     async def get_member_rights(self, chat_id: int, user_id: int) -> MemberRights:
-        """getChatMember. Чат или пользователь недоступны — прав нет."""
+        """
+        getChatMember. Чат или пользователь недоступны — прав нет.
+        Сеть, 5xx или 429 — TransientDeliveryError: «прав нет» тут было бы неправдой.
+        """
         try:
             member = await self.bot.get_chat_member(chat_id=chat_id, user_id=user_id)
         except (TelegramBadRequest, TelegramForbiddenError) as exc:
             logger.warning("getChatMember failed chat=%s user=%s: %s", chat_id, user_id, exc)
             return MemberRights.none()
+        except TelegramAPIError as exc:
+            raise _delivery_error(exc) from exc
         return MemberRights.from_member(member)
 
     async def notify(self, telegram_user_id: int, text: str) -> bool:
         """
-        Сообщение автору в личку. False — не доставлено: пользователь не нажимал
-        /start или заблокировал бота. Это не ошибка сервиса.
+        Сообщение автору в личку (HTML). False — не доставлено: пользователь не
+        нажимал /start, заблокировал бота, сбой сети. Это не ошибка сервиса.
         """
         try:
             await self.bot.send_message(
@@ -122,12 +162,13 @@ class TelegramGateway:
                 text=text,
                 link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
-        except (TelegramForbiddenError, TelegramBadRequest) as exc:
+        except TelegramAPIError as exc:
+            # Сеть и 429 тоже: уведомление не должно ронять вызывающий код
             logger.info("notify failed user=%s: %s", telegram_user_id, exc)
             return False
         return True
 
-    # ─── Отрисованный пост (превью, позже — публикация) ───────────────────────
+    # ─── Отрисованный пост (превью в личке и публикация в канал) ──────────────
 
     async def send_rendered(
         self,
@@ -136,6 +177,10 @@ class TelegramGateway:
         reply_markup: InlineKeyboardMarkup | None = None,
         photo_bytes: bytes | None = None,
     ) -> SentMessage:
+        """
+        DeliveryError — постоянная ошибка; TransientDeliveryError — временная
+        (RetryAfterError — 429 с retry_after).
+        """
         try:
             if rendered.mode == RenderModeEnum.photo:
                 message = await self.bot.send_photo(
@@ -151,8 +196,8 @@ class TelegramGateway:
                     link_preview_options=_link_preview(rendered),
                     reply_markup=reply_markup,
                 )
-        except (TelegramForbiddenError, TelegramBadRequest) as exc:
-            raise DeliveryError(str(exc)) from exc
+        except TelegramAPIError as exc:
+            raise _delivery_error(exc) from exc
         return _sent(message)
 
     async def edit_rendered(
@@ -192,12 +237,12 @@ class TelegramGateway:
                     caption=rendered.html or None,
                     reply_markup=reply_markup,
                 )
-        except TelegramForbiddenError as exc:
-            raise DeliveryError(str(exc)) from exc
         except TelegramBadRequest as exc:
             if _not_modified(exc):
                 return SentMessage(message_id=message_id)
             raise ReplaceNeededError(str(exc)) from exc
+        except TelegramAPIError as exc:
+            raise _delivery_error(exc) from exc
         return _sent(message) or SentMessage(message_id=message_id)
 
     async def edit_markup(

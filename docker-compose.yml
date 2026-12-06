@@ -2,9 +2,10 @@ name: tg-post-publisher
 
 # ─── Локальная разработка ──────────────────────────────────────────────────────
 # Только БД:                    docker compose up -d db
-# Всё (БД, миграции, API, бот): docker compose up -d --build
+# Всё (БД, миграции, API, бот, воркер): docker compose up -d --build
 # Бот работает через long polling: не запускайте второй экземпляр с тем же токеном.
-# Воркер планировщика и reverse proxy добавятся на шагах 5 и 8.
+# Воркер (планировщик) апдейты не получает, с ботом не конфликтует.
+# Reverse proxy добавится на шаге 8.
 
 x-backend: &backend
   build: .
@@ -61,6 +62,15 @@ services:
       migrate:
         condition: service_completed_successfully
     command: python -m app.bot
+
+  # Планировщик: публикует посты из очереди (можно несколько экземпляров)
+  worker:
+    <<: *backend
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    command: python -m app.worker
 
 volumes:
   db-data:

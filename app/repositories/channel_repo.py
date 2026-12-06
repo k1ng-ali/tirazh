@@ -8,6 +8,10 @@ from app.repositories.base_repo import BaseRepository
 
 class ChannelRepository(BaseRepository):
 
+    async def get(self, channel_id: int) -> Channel | None:
+        result = await self.db.execute(select(Channel).where(Channel.id == channel_id))
+        return result.scalar_one_or_none()
+
     async def get_by_telegram_id(self, telegram_chat_id: int) -> Channel | None:
         result = await self.db.execute(select(Channel).where(Channel.telegram_chat_id == telegram_chat_id))
         return result.scalar_one_or_none()
