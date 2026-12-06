@@ -140,12 +140,12 @@ async def test_uploaded_video_sent_by_file_id_without_download(db, env, tg, imag
     assert rendered.file_id == "upload-uniq-1" and media_bytes is None
     assert result.post.media[0].model_dump() == {"type": "video", "url": None, "upload_id": upload_id}
 
-    # Публикация — по file_id из превью, без скачивания
+    # Публикация — по file_id загрузки, без скачивания
     await posts.approve(user.id, result.post.id, revision=1, publish_now=True)
     await publisher.claim_due()
     assert await publisher.publish(result.post.id) == "published"
     [send] = [c for c in tg.send_rendered.await_args_list if c.args[0] == CHAT_ID]
-    assert send.args[1].mode == RenderModeEnum.video and send.args[1].file_id == "file-xyz"
+    assert send.args[1].mode == RenderModeEnum.video and send.args[1].file_id == "upload-uniq-1"
     assert send.args[3] is None
     images.fetch.assert_not_awaited()
 

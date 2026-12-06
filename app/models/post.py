@@ -3,7 +3,9 @@
 
 - source: service (через сервис) / channel (channel_post) / import (переслан боту)
 - status: статусная машина PostStatusEnum; для source=channel/import — сразу published
-- media: медиа поста (PostMedia, SPEC 1.2), грузится вместе с постом
+- format: text (обычное сообщение) или rich (Rich Message, SPEC 1.3)
+- media: медиа поста (PostMedia, SPEC 1.2), грузится вместе с постом; у rich-поста —
+  все <img>/<video> из HTML по порядку
 - revision: растёт при каждой правке текста, медиа или времени
 - approved_revision: какую ревизию подтвердил автор; publish разрешён, только если
   approved_revision == revision (SPEC 1.1, принцип 4)
@@ -26,6 +28,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import relationship
 
 from app.core.database import Base
+from app.enums.post_format import PostFormatEnum
 from app.enums.post_source import PostSourceEnum
 from app.enums.post_status import PostStatusEnum
 from app.models.media import PostMedia
@@ -61,6 +64,12 @@ class Post(Base):
     # ─── Содержимое ───────────────────────────────────────────────────────────
     text = Column(Text, nullable=False, default="", server_default="")
     parse_mode = Column(String, nullable=False, default="HTML", server_default="HTML")
+    format = Column(
+        String,
+        nullable=False,
+        default=PostFormatEnum.text.value,
+        server_default=PostFormatEnum.text.value,
+    )
     # selectin: медиа приходит любым запросом поста — ленивой загрузки в async нет
     media = relationship(
         PostMedia,

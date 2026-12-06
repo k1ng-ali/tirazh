@@ -40,7 +40,7 @@ from app.repositories.post_event_repo import PostEventRepository
 from app.repositories.post_repo import PostRepository
 from app.repositories.user_repo import UserRepository
 from app.services.post_state import ensure_transition
-from app.services.preview_service import PreviewService
+from app.services.preview_service import PreviewService, remember_file_ids
 from app.telegram import texts
 from app.telegram.gateway import (
     DeliveryError,
@@ -160,9 +160,8 @@ class PublisherService:
             # claim_due это уже проверил; защита на случай ручной правки БД
             raise PublishError("The current revision of the post is not approved")
 
-        media = post.media[0] if post.media else None
-        rendered = render_post(post.text, media)
-        media_bytes = await self._media_bytes(media, rendered)
+        rendered = render_post(post.text, post.media, post.format)
+        media_bytes = await self._media_bytes(post.media[0] if post.media else None, rendered)
 
         transient_failures = 0
         rate_limit_waited = 0.0
@@ -218,9 +217,7 @@ class PublisherService:
         post.telegram_message_id = sent.message_id
         post.published_at = utcnow()
         post.error = None
-        media = post.media[0] if post.media else None
-        if sent.file_id and media is not None and not media.file_id:
-            media.file_id = sent.file_id
+        remember_file_ids(post, sent)
         await self._move(post, S.published, E.published, telegram_message_id=sent.message_id)
         await self.db.commit()
         logger.info("Post %s published as message %s", post.id, sent.message_id)

@@ -1,8 +1,9 @@
 from datetime import datetime
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 
+from app.enums.post_format import PostFormatEnum
 from app.enums.post_source import PostSourceEnum
 from app.enums.post_status import PostStatusEnum
 from app.models.channel import Channel
@@ -33,11 +34,13 @@ class PostRepository(BaseRepository):
         text: str,
         media: list[PostMedia],
         publish_at: datetime | None,
+        post_format: str = PostFormatEnum.text.value,
     ) -> Post:
         post = Post(
             channel_id=channel_id,
             author_user_id=author_user_id,
             text=text,
+            format=post_format,
             media=media,
             publish_at=publish_at,
             source=PostSourceEnum.service.value,
@@ -173,13 +176,15 @@ class PostRepository(BaseRepository):
         telegram_message_id: int,
         text: str,
         published_at: datetime,
+        post_format: str = PostFormatEnum.text.value,
     ) -> None:
         """
         Пост из channel_post / edited_channel_post.
 
         Новый — сохраняется как source=channel. Уже известный (в том числе
         опубликованный сервисом и потом исправленный руками в Telegram) —
-        обновляется только текст; источник и статус не трогаем.
+        обновляется только текст; источник и статус не трогаем. Исключение —
+        rich-пост сервиса: его текст не перезаписывается.
         """
         stmt = (
             insert(Post)
@@ -187,6 +192,7 @@ class PostRepository(BaseRepository):
                 channel_id=channel_id,
                 telegram_message_id=telegram_message_id,
                 text=text,
+                format=post_format,
                 source=PostSourceEnum.channel.value,
                 status=PostStatusEnum.published.value,
                 published_at=published_at,
@@ -194,6 +200,12 @@ class PostRepository(BaseRepository):
             .on_conflict_do_update(
                 constraint=_UQ_CHANNEL_MESSAGE,
                 set_={"text": text, "updated_at": func.now()},
+                # Rich-пост сервиса хранит исходный HTML со ссылками на медиа (upload:N, URL) —
+                # пересказ из Telegram с пометками [photo] его бы испортил
+                where=or_(
+                    Post.source != PostSourceEnum.service.value,
+                    Post.format != PostFormatEnum.rich.value,
+                ),
             )
         )
         await self.db.execute(stmt)
@@ -205,6 +217,7 @@ class PostRepository(BaseRepository):
         telegram_message_id: int,
         text: str,
         published_at: datetime,
+        post_format: str = PostFormatEnum.text.value,
     ) -> bool:
         """Пересланный боту пост. False — такой пост уже есть."""
         stmt = (
@@ -214,6 +227,7 @@ class PostRepository(BaseRepository):
                 author_user_id=author_user_id,
                 telegram_message_id=telegram_message_id,
                 text=text,
+                format=post_format,
                 source=PostSourceEnum.import_.value,
                 status=PostStatusEnum.published.value,
                 published_at=published_at,

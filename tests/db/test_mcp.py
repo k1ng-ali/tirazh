@@ -209,3 +209,22 @@ async def test_requires_token(owner, monkeypatch):
     async with Client(mcp) as mcp_client:
         result = await mcp_client.call_tool("list_channels", {})
         assert result.is_error and "Not authenticated" in result.content[0].text
+
+
+async def test_rich_draft_via_mcp(owner):
+    _, channel = owner
+    async with Client(mcp) as mcp_client:
+        created = await call(
+            mcp_client,
+            "create_draft",
+            channel_id=channel.id,
+            text="<h2>Guide</h2><ul><li>one</li></ul>",
+            format="rich",
+        )
+        assert created["post"]["format"] == "rich"
+        assert created["post"]["text"] == "<h2>Guide</h2><ul><li>one</li></ul>"
+
+        switched = await call(
+            mcp_client, "update_draft", post_id=created["post"]["id"], format="text", text="<b>Plain</b>"
+        )
+        assert switched["post"]["format"] == "text" and switched["post"]["revision"] == 2

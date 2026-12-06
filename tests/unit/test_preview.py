@@ -17,14 +17,14 @@ def media(kind="photo", url="https://example.com/a.png", file_id=None):
 
 
 def test_render_post_text_only():
-    rendered = render_post("<b>Hi</b>", None)
+    rendered = render_post("<b>Hi</b>")
     assert rendered.mode == RenderModeEnum.text
     assert rendered.html == "<b>Hi</b>"
     assert not rendered.has_media_file
 
 
 def test_render_post_short_text_with_image_is_photo():
-    rendered = render_post("<b>Hi</b>", media(file_id="file-1"))
+    rendered = render_post("<b>Hi</b>", [media(file_id="file-1")])
     assert rendered.mode == RenderModeEnum.photo
     assert rendered.file_id == "file-1"
     assert rendered.has_media_file
@@ -32,12 +32,12 @@ def test_render_post_short_text_with_image_is_photo():
 
 def test_render_post_caption_limit_counts_visible_text():
     # 1024 видимых символа + теги — ещё подпись
-    rendered = render_post("<b>" + "a" * 1024 + "</b>", media())
+    rendered = render_post("<b>" + "a" * 1024 + "</b>", [media()])
     assert rendered.mode == RenderModeEnum.photo
 
 
 def test_render_post_long_text_with_image_uses_link_preview():
-    rendered = render_post("a" * 1025, media(file_id="file-1"))
+    rendered = render_post("a" * 1025, [media(file_id="file-1")])
     assert rendered.mode == RenderModeEnum.text_with_image_preview
     assert rendered.media_url == "https://example.com/a.png"
     # file_id в превью ссылки не используется
@@ -46,14 +46,14 @@ def test_render_post_long_text_with_image_uses_link_preview():
 
 
 def test_render_post_video_is_video_with_caption():
-    rendered = render_post("<b>Hi</b>", media(kind="video", url=None, file_id="vid-1"))
+    rendered = render_post("<b>Hi</b>", [media(kind="video", url=None, file_id="vid-1")])
     assert rendered.mode == RenderModeEnum.video
     assert rendered.file_id == "vid-1" and rendered.has_media_file
 
 
 def test_render_post_uploaded_photo_never_uses_link_preview():
     # У загрузки нет URL — превью ссылки невозможно (длинный текст отсекает валидация)
-    rendered = render_post("a" * 1025, media(url=None, file_id="file-1"))
+    rendered = render_post("a" * 1025, [media(url=None, file_id="file-1")])
     assert rendered.mode == RenderModeEnum.photo
 
 

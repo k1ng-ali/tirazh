@@ -15,10 +15,17 @@ import logging
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import InvalidInputError
+from app.enums.post_format import PostFormatEnum
 from app.models.channel import Channel
 from app.models.post import Post
 from app.repositories.user_repo import UserRepository
-from app.telegram.gateway import DeliveryError, ReplaceNeededError, TelegramGateway
+from app.telegram.gateway import (
+    DeliveryError,
+    RejectedError,
+    ReplaceNeededError,
+    SentMessage,
+    TelegramGateway,
+)
 from app.telegram.links import post_link
 from app.telegram.media_fetcher import MediaFetcher
 from app.telegram.preview_keyboard import preview_keyboard
@@ -55,8 +62,8 @@ class PreviewService:
         if author is None:
             return []
 
+        rendered = render_post(post.text, post.media, post.format)
         media = post.media[0] if post.media else None
-        rendered = render_post(post.text, media)
         markup = preview_keyboard(
             post, channel, author.timezone, link=post_link(channel, post.telegram_message_id)
         )
@@ -86,6 +93,9 @@ class PreviewService:
                     sent = await self.tg.send_rendered(chat_id, rendered, markup, media_bytes)
             else:
                 sent = await self.tg.send_rendered(chat_id, rendered, markup, media_bytes)
+        except RejectedError as exc:
+            logger.info("Preview for post %s rejected by Telegram: %s", post.id, exc)
+            return [f"Telegram rejected the preview: {exc}. Fix the post with update_draft."]
         except DeliveryError as exc:
             logger.info("Preview for post %s not delivered: %s", post.id, exc)
             return [
@@ -94,7 +104,21 @@ class PreviewService:
             ]
 
         post.preview_message_id = sent.message_id
-        if sent.file_id and rendered.has_media_file:
-            media.file_id = sent.file_id
+        remember_file_ids(post, sent)
         await self.db.commit()
         return []
+
+
+def remember_file_ids(post: Post, sent: SentMessage) -> None:
+    """
+    file_id медиа из ответа Telegram: дальше файл не скачивается и не загружается
+    заново. У сообщения с превью ссылки file_id нет — там и запоминать нечего.
+    """
+    if post.format == PostFormatEnum.rich.value:
+        # Порядок медиа в ответе — порядок в HTML; не сошлось число — не угадываем
+        if len(sent.media_file_ids) == len(post.media):
+            for item, file_id in zip(post.media, sent.media_file_ids, strict=True):
+                item.file_id = item.file_id or file_id
+        return
+    if sent.file_id and post.media and not post.media[0].file_id:
+        post.media[0].file_id = sent.file_id
