@@ -12,6 +12,10 @@ def test_metadata_has_mvp_tables():
         "channel_profiles",
         "posts",
         "post_events",
+        "oauth_clients",
+        "oauth_login_requests",
+        "oauth_authorization_codes",
+        "oauth_tokens",
     }
 
 

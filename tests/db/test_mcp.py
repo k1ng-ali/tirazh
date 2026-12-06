@@ -40,7 +40,7 @@ def tg() -> PreviewTelegram:
 @pytest_asyncio.fixture
 async def owner(db, migrated_db_url, tg, monkeypatch):
     """
-    (пользователь, канал): dev-пользователь /mcp — владелец канала.
+    (пользователь, канал): владелец токена /mcp — владелец канала.
 
     Сам MCP-клиент открывается в теле теста (async with Client(mcp)): anyio не
     даёт закрыть его в другой задаче, а pytest-asyncio закрывает фикстуры отдельно.
@@ -55,8 +55,8 @@ async def owner(db, migrated_db_url, tg, monkeypatch):
     factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     monkeypatch.setattr(context, "session_factory", factory)
     monkeypatch.setattr(context, "gateway_factory", fake_gateway)
-    monkeypatch.setattr(settings, "DEV_MODE", True)
-    monkeypatch.setattr(settings, "MCP_DEV_TELEGRAM_ID", OWNER_TG)
+    # Вместо OAuth-токена (его проверку покрывает test_oauth.py)
+    monkeypatch.setattr(context, "current_user_id", lambda: user.id)
     yield user, channel
     await engine.dispose()
 
@@ -185,15 +185,8 @@ async def test_invalid_arguments_rejected(owner):
         assert result.is_error
 
 
-async def test_unregistered_dev_user(owner, monkeypatch):
+async def test_requires_token(owner, monkeypatch):
+    monkeypatch.setattr(context, "current_user_id", lambda: None)
     async with Client(mcp) as mcp_client:
-        monkeypatch.setattr(settings, "MCP_DEV_TELEGRAM_ID", 555)
-        error = await call_error(mcp_client, "list_channels")
-        assert error["error"] == "not_registered"
-
-
-async def test_requires_dev_mode(owner, monkeypatch):
-    async with Client(mcp) as mcp_client:
-        monkeypatch.setattr(settings, "DEV_MODE", False)
         result = await mcp_client.call_tool("list_channels", {})
         assert result.is_error and "Not authenticated" in result.content[0].text

@@ -1,5 +1,6 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -19,15 +20,31 @@ from app.core.errors import (
 
 DEV_MODE = settings.DEV_MODE
 
-# /mcp без авторизации допустим только локально: до OAuth (шаг 7) он работает
-# от имени одного dev-пользователя и подключается лишь в DEV_MODE
-MCP_ENABLED = DEV_MODE and settings.MCP_DEV_TELEGRAM_ID is not None and bool(settings.BOT_TOKEN)
+# /mcp и OAuth работают, когда известен публичный адрес (issuer OAuth) и есть бот
+MCP_ENABLED = bool(settings.PUBLIC_BASE_URL and settings.BOT_TOKEN)
+
+
+def transport_security():
+    """Защита от DNS rebinding: Host только наш домен (и localhost для разработки)."""
+    from mcp.server.transport_security import TransportSecuritySettings
+
+    public = urlparse(settings.PUBLIC_BASE_URL)
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=[public.netloc, "127.0.0.1:*", "localhost:*"],
+        allowed_origins=[f"{public.scheme}://{public.netloc}", "http://127.0.0.1:*", "http://localhost:*"],
+    )
+
 
 if MCP_ENABLED:
-    from app.mcp_server.server import mcp
+    from app.api.oauth import init_oauth_routes
+    from app.api.oauth import router as oauth_router
+    from app.mcp_server.server import mcp, oauth_provider
 
-    # Создаёт session_manager; приложение монтируется в конце файла
-    mcp_app = mcp.streamable_http_app(streamable_http_path="/mcp")
+    init_oauth_routes(oauth_provider)
+    # Создаёт session_manager; приложение монтируется в конце файла. Внутри — /mcp,
+    # /authorize, /token, /register, /revoke и /.well-known/* (MCP SDK)
+    mcp_app = mcp.streamable_http_app(streamable_http_path="/mcp", transport_security=transport_security())
 
 
 @asynccontextmanager
@@ -48,8 +65,9 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Маршруты по SPEC: /mcp (шаг 6, ниже), /oauth/* и /.well-known/* (шаг 7),
-# /tg/webhook (шаг 8).
+# Маршруты по SPEC: /mcp и OAuth (ниже), /tg/webhook (шаг 8).
+if MCP_ENABLED:
+    app.include_router(oauth_router)
 
 
 # ─── Доменные ошибки → HTTP ───────────────────────────────────────────────────
