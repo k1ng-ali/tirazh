@@ -24,6 +24,10 @@ class Settings(BaseSettings):
     BOT_USERNAME: str = ""
     # Секрет заголовка X-Telegram-Bot-Api-Secret-Token для webhook
     WEBHOOK_SECRET: str = ""
+    # Вход через Telegram (OpenID Connect): BotFather → бот → Login Widget.
+    # Пусто — страница входа показывает старый виджет (нужен /setdomain)
+    TELEGRAM_CLIENT_ID: str = ""
+    TELEGRAM_CLIENT_SECRET: str = ""
 
     # Публичный https-адрес сервиса без слеша на конце (webhook, OAuth)
     PUBLIC_BASE_URL: str = ""

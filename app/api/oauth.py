@@ -1,8 +1,10 @@
 """
 Страница входа OAuth (SPEC: вход через Telegram Login).
 
-/oauth/login?request=…      — страница с виджетом Telegram Login
-/oauth/telegram?request=…   — сюда виджет возвращает подписанные данные пользователя
+/oauth/login?request=…      — страница входа: кнопка «Войти через Telegram» (OpenID
+                              Connect) или старый виджет, если OIDC не настроен
+/oauth/telegram             — возврат из Telegram: ?code=…&state=… (OIDC) или
+                              ?request=… с подписанными полями (старый виджет)
 /oauth/dev-login            — только DEV_MODE: вход как MCP_DEV_TELEGRAM_ID без виджета
                               (виджет не работает на localhost: домен задаётся в BotFather)
 
@@ -19,6 +21,7 @@ from app.core.errors import InvalidInputError
 from app.schemas.telegram import TelegramUserIn
 from app.services.oauth_service import OAuthProvider
 from app.telegram.login_widget import verify_login
+from app.telegram.oidc import TelegramOidcClient
 
 router = APIRouter(prefix="/oauth", tags=["OAuth"])
 
@@ -34,6 +37,23 @@ def _get_provider() -> OAuthProvider:
     if _provider is None:
         raise RuntimeError("OAuth is not configured")
     return _provider
+
+
+_oidc: TelegramOidcClient | None = None
+
+
+def oidc_client() -> TelegramOidcClient | None:
+    """Клиент OIDC, если в .env есть TELEGRAM_CLIENT_ID и TELEGRAM_CLIENT_SECRET."""
+    global _oidc
+    if not (settings.TELEGRAM_CLIENT_ID and settings.TELEGRAM_CLIENT_SECRET):
+        return None
+    if _oidc is None or _oidc.client_id != settings.TELEGRAM_CLIENT_ID:
+        _oidc = TelegramOidcClient(settings.TELEGRAM_CLIENT_ID, settings.TELEGRAM_CLIENT_SECRET)
+    return _oidc
+
+
+def redirect_uri() -> str:
+    return f"{settings.PUBLIC_BASE_URL}/oauth/telegram"
 
 
 def dev_login_enabled() -> bool:
@@ -54,6 +74,8 @@ _PAGE = """<!DOCTYPE html>
   h1 {{ font-size: 22px; margin: 0 0 8px; }}
   p {{ color: #5b6b7b; line-height: 1.45; margin: 0 0 20px; }}
   .dev {{ margin-top: 24px; padding-top: 16px; border-top: 1px dashed #d5dde5; }}
+  .tg {{ display: inline-block; background: #2aabee; color: #fff; text-decoration: none;
+         border-radius: 10px; padding: 12px 22px; font-size: 16px; font-weight: 600; }}
   button {{ background: #2aabee; color: #fff; border: 0; border-radius: 10px; padding: 10px 18px;
            font-size: 15px; cursor: pointer; }}
   .muted {{ font-size: 13px; color: #8a99a8; }}
@@ -82,14 +104,20 @@ async def login_page(request: str = ""):
     except InvalidInputError:
         return _error_page("Ссылка для входа устарела.")
 
-    auth_url = f"{settings.PUBLIC_BASE_URL}/oauth/telegram?request={request}"
-    widget = (
-        '<script async src="https://telegram.org/js/telegram-widget.js?22" '
-        f'data-telegram-login="{escape(settings.BOT_USERNAME)}" data-size="large" '
-        f'data-auth-url="{escape(auth_url)}" data-request-access="write"></script>'
-        if settings.BOT_USERNAME
-        else '<p class="muted">BOT_USERNAME не задан — виджет Telegram недоступен.</p>'
-    )
+    oidc = oidc_client()
+    if oidc is not None:
+        # Без автоперехода: пользователь видит, какой клиент просит доступ
+        url = oidc.authorize_url(state=request, redirect_uri=redirect_uri())
+        widget = f'<a class="tg" href="{escape(url)}">Войти через Telegram</a>'
+    elif settings.BOT_USERNAME:
+        auth_url = f"{redirect_uri()}?request={request}"
+        widget = (
+            '<script async src="https://telegram.org/js/telegram-widget.js?22" '
+            f'data-telegram-login="{escape(settings.BOT_USERNAME)}" data-size="large" '
+            f'data-auth-url="{escape(auth_url)}" data-request-access="write"></script>'
+        )
+    else:
+        widget = '<p class="muted">Вход через Telegram не настроен.</p>'
     dev = ""
     if dev_login_enabled():
         dev = (
@@ -109,11 +137,27 @@ async def login_page(request: str = ""):
 @router.get("/telegram")
 async def telegram_callback(request: Request):
     params = dict(request.query_params)
-    token = params.pop("request", "")
-    try:
-        tg_user = verify_login(params, settings.BOT_TOKEN)
-    except InvalidInputError:
-        return _error_page("Telegram не подтвердил вход. Попробуйте ещё раз.")
+    if "state" in params:
+        token = params["state"]
+        oidc = oidc_client()
+        if oidc is None or "code" not in params:
+            # error=access_denied — пользователь отменил вход в Telegram
+            return _error_page("Telegram не подтвердил вход. Попробуйте ещё раз.")
+        try:
+            # Ссылка ещё жива? Иначе незачем ходить в Telegram
+            await _get_provider().check_login_request(token)
+        except InvalidInputError:
+            return _error_page("Ссылка для входа устарела.")
+        try:
+            tg_user = await oidc.login(code=params["code"], state=token, redirect_uri=redirect_uri())
+        except InvalidInputError:
+            return _error_page("Telegram не подтвердил вход. Попробуйте ещё раз.")
+    else:
+        token = params.pop("request", "")
+        try:
+            tg_user = verify_login(params, settings.BOT_TOKEN)
+        except InvalidInputError:
+            return _error_page("Telegram не подтвердил вход. Попробуйте ещё раз.")
     try:
         redirect = await _get_provider().complete_login(token, tg_user)
     except InvalidInputError:

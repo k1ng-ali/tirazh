@@ -371,3 +371,52 @@ async def register_second(provider: OAuthProvider) -> OAuthClientInformationFull
     )
     await provider.register_client(client)
     return client
+
+
+# ─── Вход через Telegram OpenID Connect ───────────────────────────────────────
+
+
+@pytest_asyncio.fixture
+async def oidc(monkeypatch):
+    from tests.unit.test_oidc import CLIENT_ID, SECRET, FakeOidc
+
+    monkeypatch.setattr(settings, "TELEGRAM_CLIENT_ID", CLIENT_ID)
+    monkeypatch.setattr(settings, "TELEGRAM_CLIENT_SECRET", SECRET)
+    client = FakeOidc()
+    monkeypatch.setattr(oauth_routes, "_oidc", client)
+    return client
+
+
+async def test_login_page_links_to_telegram_oidc(provider, login_http, oidc):
+    token = await login_request(provider, await register(provider))
+    page = await login_http.get("/oauth/login", params={"request": token})
+    assert "https://oauth.telegram.org/auth?" in page.text
+    assert "Войти через Telegram" in page.text and "telegram-widget.js" not in page.text
+
+
+async def test_oidc_callback_logs_in(provider, login_http, oidc):
+    from tests.unit.test_oidc import make_token
+
+    oidc.token_response = (200, {"id_token": make_token(id=OWNER_TG)})
+    token = await login_request(provider, await register(provider))
+    response = await login_http.get("/oauth/telegram", params={"code": "c1", "state": token})
+    assert response.status_code == 302 and "code=" in response.headers["location"]
+    assert oidc.posted[0]["redirect_uri"] == f"{BASE}/oauth/telegram"
+
+
+async def test_oidc_callback_rejects_bad_token_and_stale_state(provider, login_http, oidc):
+    from tests.unit.test_oidc import OTHER_KEY, make_token
+
+    oidc.token_response = (200, {"id_token": make_token(key=OTHER_KEY, id=OWNER_TG)})
+    token = await login_request(provider, await register(provider))
+    response = await login_http.get("/oauth/telegram", params={"code": "c1", "state": token})
+    assert response.status_code == 400
+
+    response = await login_http.get("/oauth/telegram", params={"code": "c1", "state": "stale"})
+    assert response.status_code == 400 and "устарела" in response.text
+
+
+async def test_oidc_callback_user_cancelled(provider, login_http, oidc):
+    token = await login_request(provider, await register(provider))
+    response = await login_http.get("/oauth/telegram", params={"error": "access_denied", "state": token})
+    assert response.status_code == 400 and oidc.posted == []
