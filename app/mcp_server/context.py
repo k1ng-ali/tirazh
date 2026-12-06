@@ -4,8 +4,8 @@
 Инструменты тонкие: открыли scope → вызвали один метод сервиса → вернули схему.
 Доменная ошибка превращается в ToolError: ИИ видит, что не так и что сделать.
 
-Пользователь на шаге 6 — dev-пользователь из MCP_DEV_TELEGRAM_ID (только DEV_MODE).
-На шаге 7 его заменит владелец OAuth-токена.
+Пользователь — владелец OAuth access-токена (subject = users.id). Токен уже
+проверен SDK (RequireAuthMiddleware + OAuthProvider.load_access_token).
 """
 
 import json
@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from aiogram import Bot
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
+from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,7 +24,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.core.errors import DomainError
-from app.repositories.user_repo import UserRepository
 from app.telegram.gateway import TelegramGateway
 
 
@@ -67,23 +67,19 @@ def tool_error(exc: DomainError) -> ToolError:
     return ToolError(json.dumps(exc.to_dict(), ensure_ascii=False))
 
 
-async def resolve_user_id(db: AsyncSession) -> int:
-    telegram_id = settings.MCP_DEV_TELEGRAM_ID
-    if not settings.DEV_MODE or telegram_id is None:
+def current_user_id() -> int | None:
+    """users.id владельца токена текущего запроса."""
+    token = get_access_token()
+    if token is None or not token.subject:
+        return None
+    return int(token.subject)
+
+
+def resolve_user_id() -> int:
+    user_id = current_user_id()
+    if user_id is None:
         raise ToolError("Not authenticated")
-    user = await UserRepository(db=db).get_by_telegram_id(telegram_id)
-    if user is None:
-        raise ToolError(
-            json.dumps(
-                {
-                    "error": "not_registered",
-                    "message": "The user hasn't started the Telegram bot yet",
-                    "hint": f"Ask the user to open @{settings.BOT_USERNAME or 'the bot'} and press /start.",
-                },
-                ensure_ascii=False,
-            )
-        )
-    return user.id
+    return user_id
 
 
 @asynccontextmanager
@@ -91,7 +87,7 @@ async def tool_scope(ctx: Context) -> AsyncIterator[ToolScope]:
     state: McpState = ctx.request_context.lifespan_context
     async with session_factory() as db:
         try:
-            user_id = await resolve_user_id(db)
+            user_id = resolve_user_id()
             yield ToolScope(db=db, tg=state.tg, user_id=user_id)
         except DomainError as exc:
             await db.rollback()

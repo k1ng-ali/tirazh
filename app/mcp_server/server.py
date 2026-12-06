@@ -10,16 +10,20 @@ from datetime import datetime
 from typing import Annotated
 from zoneinfo import ZoneInfo
 
+from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
+from app.core.config import settings
+from app.mcp_server import context
 from app.mcp_server.context import mcp_lifespan, tool_scope
 from app.repositories.user_repo import UserRepository
 from app.schemas.channel import ChannelProfileIn, ChannelProfileOut, ChannelProfileWithClockOut, ChannelsOut
 from app.schemas.post import DraftCreateIn, DraftUpdateIn, PostOut, PostWithWarningsOut, RecentPostOut
 from app.services.channel_service import ChannelService
 from app.services.factory import build_post_service
+from app.services.oauth_service import OAuthProvider
 
 INSTRUCTIONS = """\
 Tirazh publishes posts to the user's Telegram channels.
@@ -43,12 +47,34 @@ use them to turn "tomorrow at 9" into an exact timestamp.
 Errors come back as JSON {"error", "message", "hint"}: follow the hint.
 """
 
+# Провайдер берёт сессию через context.session_factory — тесты подменяют её
+oauth_provider = OAuthProvider(session_factory=lambda: context.session_factory())
+
+
+def auth_settings() -> AuthSettings | None:
+    """OAuth 2.1 по спецификации MCP: discovery, DCR, PKCE. Без PUBLIC_BASE_URL — выключен."""
+    if not settings.PUBLIC_BASE_URL:
+        return None
+    return AuthSettings(
+        issuer_url=settings.PUBLIC_BASE_URL,
+        resource_server_url=f"{settings.PUBLIC_BASE_URL}/mcp",
+        # Ресурс токена проверяет OAuthProvider.load_access_token
+        validate_token_resource=False,
+        client_registration_options=ClientRegistrationOptions(enabled=True),
+        revocation_options=RevocationOptions(enabled=True),
+    )
+
+
+_auth = auth_settings()
+
 mcp = MCPServer(
     name="tirazh",
     title="Tirazh — Telegram channel publisher",
     instructions=INSTRUCTIONS,
     version="0.1.0",
     lifespan=mcp_lifespan,
+    auth=_auth,
+    auth_server_provider=oauth_provider if _auth else None,
 )
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=False)

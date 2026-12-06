@@ -14,7 +14,7 @@ Telegram, ждёт подтверждения и публикует в кана�
 | 4 | Превью и кнопки подтверждения | ✅ |
 | 5 | Планировщик | ✅ |
 | 6 | MCP-сервер (без авторизации) | ✅ |
-| 7 | OAuth + Telegram Login + allowlist | — |
+| 7 | OAuth + Telegram Login + allowlist | ✅ |
 | 8 | Деплой, webhook, коннектор в Claude | — |
 
 ## Запуск локально
@@ -59,14 +59,33 @@ docker compose logs -f worker     # «Scheduler worker started as @...»
 порядок вызовов, разрешённые теги, лимиты, таймзона. Доменная ошибка возвращается
 инструментом как JSON `{"error", "message", "hint"}`.
 
-До OAuth (шаг 7) `/mcp` подключается **только при `DEV_MODE=true`** и заданном
-`MCP_DEV_TELEGRAM_ID` и работает от имени этого пользователя (он должен нажать
-/start в боте). Слушает только localhost (защита от DNS rebinding).
+`/mcp` подключается, когда заданы `PUBLIC_BASE_URL` и `BOT_TOKEN`, и требует
+OAuth-токен. Host-заголовок — только домен из `PUBLIC_BASE_URL` и localhost
+(защита от DNS rebinding).
 
-Проверка через MCP Inspector:
+### Авторизация (OAuth 2.1)
+
+По спецификации авторизации MCP. Эндпоинты отдаёт MCP SDK, хранилище и вход — наши:
+
+| Маршрут | Что |
+|---|---|
+| `/.well-known/oauth-protected-resource/mcp`, `/.well-known/oauth-authorization-server` | discovery |
+| `/register` | динамическая регистрация клиентов (RFC 7591) |
+| `/authorize` → `/oauth/login` | страница входа через Telegram Login |
+| `/oauth/telegram` | проверка подписи виджета (`hash` по токену бота), allowlist, код |
+| `/token`, `/revoke` | коды с PKCE (S256) → access (1 ч) + refresh (30 дней) с ротацией |
+
+- В БД только SHA-256 хэши кодов, токенов и ссылок входа (`oauth_*`).
+- Вход только для Telegram ID из `ALLOWED_TELEGRAM_IDS`; убрали ID из списка — токены
+  перестают работать при следующем запросе.
+- Виджет Telegram Login работает только на домене, заданном в BotFather (`/setdomain`),
+  поэтому локально при `DEV_MODE=true` на странице входа есть кнопка
+  «Войти как dev-пользователь» (`MCP_DEV_TELEGRAM_ID`).
+
+Проверка через MCP Inspector (`PUBLIC_BASE_URL=http://127.0.0.1:8030`):
 
 ```bash
-npx @modelcontextprotocol/inspector   # Transport: Streamable HTTP, URL: http://127.0.0.1:8030/mcp
+npx @modelcontextprotocol/inspector   # Streamable HTTP, URL: http://127.0.0.1:8030/mcp → Connect → вход
 ```
 
 **Пароль БД.** Postgres задаёт пароль только при первом создании тома. Если
@@ -129,15 +148,17 @@ docker run --rm -v "$(pwd):/src" -w /src python:3.12-slim sh -c "pip install -q 
 
 ```
 app/
-├── main.py           # FastAPI: /healthz, доменные ошибки, /mcp (DEV_MODE); позже /oauth, /tg/webhook
+├── main.py           # FastAPI: /healthz, доменные ошибки, /mcp и OAuth; позже /tg/webhook
+├── api/
+│   └── oauth.py      # /oauth/login, /oauth/telegram, /oauth/dev-login
 ├── core/
 │   ├── config.py     # Settings из .env
 │   ├── database.py   # async engine, сессии, Base с единым именованием ограничений
 │   └── errors.py     # доменные исключения (сервисы не бросают HTTPException)
 ├── enums/            # статусы поста, источники, роли, тарифы, итоги привязки/импорта
-├── models/           # users, channels, channel_members, channel_profiles, posts, post_events
+├── models/           # users, channels, channel_members, channel_profiles, posts, post_events, oauth_*
 ├── schemas/          # Pydantic: посты, каналы, стайлгайд, TelegramUserIn
-├── repositories/     # запросы и upsert'ы: user, channel, channel_member, channel_profile, post, post_event
+├── repositories/     # запросы и upsert'ы: user, channel, channel_member, channel_profile, post, post_event, oauth
 ├── policy/
 │   ├── channel_policy.py # «можно / нельзя»: канал свой, бот и автор могут публиковать (getChatMember)
 │   ├── rights_cache.py   # кэш прав на 5 минут, сброс по my_chat_member
@@ -146,6 +167,7 @@ app/
 │   ├── post_service.py   # черновик → подтверждение по ревизии → очередь; правка опубликованного; списки
 │   ├── publisher_service.py # публикация из очереди: забор, повторы, failed, зависшие в publishing
 │   ├── preview_service.py # превью в личке: отправка, правка на месте, file_id картинки
+│   ├── oauth_service.py  # OAuth-провайдер для MCP SDK: клиенты, вход, коды, токены
 │   ├── factory.py        # сборка PostService и PublisherService с превью (бот, воркер, позже MCP)
 │   ├── post_state.py     # статусная машина поста
 │   ├── channel_service.py # привязка канала, list_channels с текущим временем, стайлгайд
@@ -157,6 +179,7 @@ app/
 │   ├── images.py     # скачивание картинки с защитой от SSRF
 │   ├── preview_keyboard.py # кнопки превью, callback data с ревизией
 │   ├── links.py      # ссылка t.me на пост
+│   ├── login_widget.py # проверка подписи Telegram Login Widget
 │   ├── formatting.py # проверка и очистка HTML под Telegram, лимиты 4096/1024
 │   └── texts.py      # тексты бота
 ├── bot/
@@ -165,7 +188,7 @@ app/
 │   └── handlers/     # start, membership, channel_posts, preview (кнопки), dev (тест-команды), private
 ├── mcp_server/
 │   ├── server.py     # MCPServer и 11 инструментов (описания для ИИ)
-│   └── context.py    # сессия БД, адаптер Telegram, текущий пользователь, DomainError → ToolError
+│   └── context.py    # сессия БД, адаптер Telegram, пользователь из токена, DomainError → ToolError
 ├── worker/
 │   ├── __main__.py   # python -m app.worker — планировщик
 │   └── scheduler.py  # цикл: забрать подошедшие, опубликовать, раз в минуту — восстановить зависшие
