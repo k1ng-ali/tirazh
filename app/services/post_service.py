@@ -11,12 +11,13 @@
 | schedule_draft   | schedule_draft               |
 | approve          | кнопки превью (шаг 4)        |
 | cancel           | cancel_post, кнопка «Отменить» |
+| edit_published_post | edit_published_post       |
 | list_posts       | list_posts                   |
 | get_recent_posts | get_recent_posts             |
 
 Подтверждение привязано к ревизии (SPEC 1.1): публиковать можно, только если
 approved_revision == revision. Без require_approval пост подтверждается сам.
-Отправку в Telegram и правку опубликованного поста делает издатель (шаг 5).
+Отправку в канал делает издатель (PublisherService, воркер шага 5).
 """
 
 from datetime import UTC, datetime
@@ -38,13 +39,27 @@ from app.repositories.user_repo import UserRepository
 from app.schemas.post import DraftCreateIn, DraftUpdateIn, PostOut, PostWithWarningsOut, RecentPostOut
 from app.services.post_state import ensure_editable, ensure_transition
 from app.services.preview_service import PreviewService
-from app.telegram.formatting import validate_post_content
-from app.telegram.gateway import TelegramGateway
+from app.telegram.formatting import CAPTION_LIMIT, validate_post_content
+from app.telegram.gateway import DeliveryError, ReplaceNeededError, TelegramGateway
 from app.telegram.links import post_link
 from app.telegram.preview_keyboard import status_text
+from app.telegram.renderer import RenderModeEnum, render_post
 
 RECENT_POSTS_LIMIT = 20
 POST_NOT_FOUND_HINT = "Call list_posts to see your drafts and scheduled posts."
+
+# edit_published_post: почему вид сообщения сменился и как этого избежать
+_MODE_CHANGE_HINT = {
+    RenderModeEnum.photo: (
+        f"The post is a photo with a caption, the caption can be at most {CAPTION_LIMIT} characters. "
+        "Shorten the text, or create a new post with create_draft."
+    ),
+    RenderModeEnum.text_with_image_preview: (
+        f"The post is text with an image preview above it, keep the text longer than {CAPTION_LIMIT} "
+        "characters, or create a new post with create_draft."
+    ),
+    RenderModeEnum.text: "Images can't be added to a published post. Create a new post with create_draft.",
+}
 
 
 def utcnow() -> datetime:
@@ -72,6 +87,7 @@ class PostService:
     def __init__(self, db: AsyncSession, tg: TelegramGateway, preview: PreviewService | None = None):
         """preview=None — без превью в личке (тесты логики статусов)."""
         self.db = db
+        self.tg = tg
         self.preview = preview
         self.repo = PostRepository(db=db)
         self.event_repo = PostEventRepository(db=db)
@@ -200,6 +216,56 @@ class PostService:
         await self.db.commit()
         await self._show_preview(post, channel)
         return self._out(post, channel)
+
+    # ─── Опубликованный пост ──────────────────────────────────────────────────
+
+    async def edit_published_post(self, user_id: int, post_id: int, text: str) -> PostWithWarningsOut:
+        """
+        Исправить текст опубликованного поста прямо в канале (editMessageText или
+        editMessageCaption — по виду сообщения). Статус не меняется, ревизия растёт.
+
+        Вид сообщения в Telegram сменить нельзя: пост-фото не станет текстом с
+        превью картинки и наоборот — такая правка отклоняется.
+        """
+        user, post, channel = await self._load_for_change(user_id, post_id)
+        if post.status != S.published.value or post.telegram_message_id is None:
+            raise ConflictError(
+                f"Post is {post.status}, only published posts can be edited in the channel",
+                hint="Use update_draft for drafts and scheduled posts.",
+            )
+        await self.policy.ensure_can_edit(user, channel)
+
+        formatted = validate_post_content(text, post.image_url)
+        if formatted.html == post.text:
+            return PostWithWarningsOut(post=self._out(post, channel), warnings=["Nothing changed."])
+
+        current = render_post(post.text, post.image_url, post.image_file_id)
+        rendered = render_post(formatted.html, post.image_url, post.image_file_id)
+        if rendered.mode != current.mode:
+            raise InvalidInputError(
+                "This edit would change the message type, Telegram can't do that for a published post",
+                hint=_MODE_CHANGE_HINT[current.mode],
+            )
+
+        try:
+            await self.tg.edit_rendered(channel.telegram_chat_id, post.telegram_message_id, rendered)
+        except ReplaceNeededError as exc:
+            raise ConflictError(
+                f"Telegram refused to edit the message: {exc}",
+                hint="The message may have been deleted from the channel. Check it with get_recent_posts.",
+            ) from exc
+        except DeliveryError as exc:
+            raise ConflictError(
+                f"Telegram refused to edit the message: {exc}", hint="Try again in a minute."
+            ) from exc
+
+        post.text = formatted.html
+        post.revision += 1
+        post.error = None
+        await self._log(post, user, E.edited, revision=post.revision)
+        await self.db.commit()
+        warnings = formatted.warnings + await self._show_preview(post, channel)
+        return PostWithWarningsOut(post=self._out(post, channel), warnings=warnings)
 
     # ─── Чтение ───────────────────────────────────────────────────────────────
 

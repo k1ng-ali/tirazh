@@ -121,3 +121,30 @@ def preview_error(exc: DomainError) -> str:
     if isinstance(exc, ConflictError):
         return "Это действие сейчас недоступно для поста."
     return "Не получилось: " + exc.message
+
+
+# ─── Публикация (планировщик) ─────────────────────────────────────────────────
+
+
+def post_published(title: str, post_id: int, link: str | None) -> str:
+    """Запасной вариант, если превью с кнопкой-ссылкой обновить не удалось."""
+    text = f"✅ Пост #{post_id} опубликован в «{escape(title)}»."
+    if link:
+        text += f"\n{escape(link)}"
+    return text
+
+
+def post_publish_failed(title: str, post_id: int, error: str) -> str:
+    return (
+        f"❌ Не удалось опубликовать пост #{post_id} в «{escape(title)}».\n"
+        f"Причина: <code>{escape(error)}</code>\n\n"
+        "Под превью снова есть кнопки: исправьте причину и опубликуйте ещё раз."
+    )
+
+
+def post_publish_interrupted(title: str, post_id: int) -> str:
+    return (
+        f"⚠️ Публикация поста #{post_id} в «{escape(title)}» прервалась на середине: "
+        "пост мог выйти, а мог и не выйти.\n\n"
+        "Проверьте канал, прежде чем публиковать его снова, — иначе получится дубль."
+    )
