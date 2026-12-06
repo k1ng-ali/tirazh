@@ -16,15 +16,13 @@ from aiogram.exceptions import TelegramAPIError
 
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
+from app.core.logging import setup_logging
 from app.telegram.gateway import TelegramGateway
 from app.worker.scheduler import run_forever
 
 
 async def main() -> None:
-    logging.basicConfig(
-        level=settings.LOG_LEVEL,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
+    setup_logging("worker")
     if not settings.BOT_TOKEN:
         raise SystemExit("BOT_TOKEN is not set")
 

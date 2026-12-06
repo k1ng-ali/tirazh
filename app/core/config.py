@@ -28,6 +28,12 @@ class Settings(BaseSettings):
     # Публичный https-адрес сервиса без слеша на конце (webhook, OAuth)
     PUBLIC_BASE_URL: str = ""
 
+    # ─── Оповещения ────────────────────────────────────────────────────────────
+    # Chat ID для ошибок (ERROR+) из логов; пусто — оповещения выключены
+    ALERT_CHAT_ID: str = ""
+    # Не чаще одного сообщения за столько секунд, остальное — пачкой
+    ALERT_MIN_INTERVAL_SECONDS: int = 60
+
     # ─── Доступ ────────────────────────────────────────────────────────────────
     # Telegram ID через запятую, кому разрешён вход (allowlist MVP)
     ALLOWED_TELEGRAM_IDS: str = ""
@@ -64,6 +70,11 @@ class Settings(BaseSettings):
     @property
     def allowed_telegram_ids(self) -> frozenset[int]:
         return frozenset(int(part) for part in self.ALLOWED_TELEGRAM_IDS.split(",") if part.strip())
+
+    @property
+    def webhook_enabled(self) -> bool:
+        """Прод: апдейты бота приходят на /tg/webhook, отдельный polling-процесс не нужен."""
+        return bool(self.BOT_TOKEN and self.WEBHOOK_SECRET and self.PUBLIC_BASE_URL.startswith("https://"))
 
     @property
     def get_db_url(self) -> str:

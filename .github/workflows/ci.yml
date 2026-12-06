@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: tgpub
+          POSTGRES_PASSWORD: tgpub
+          POSTGRES_DB: tgpub
+        ports:
+          - 5450:5432
+        options: >-
+          --health-cmd "pg_isready -U tgpub -d tgpub"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements-dev.txt
+      - name: ruff
+        run: ruff check app tests
+      - name: black
+        run: black --check app tests
+      - name: pytest
+        # Без .env conftest подставит DB_*: localhost:5450, tgpub/tgpub
+        run: pytest -q

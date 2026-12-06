@@ -1,0 +1,114 @@
+name: tirazh
+
+# ─── Прод на сервере dovtalab ──────────────────────────────────────────────────
+# Запуск из корня репозитория (.env рядом с README):
+#   docker compose -f deploy/docker-compose.prod.yml --env-file .env up -d --build
+# Обновление: deploy/update.sh
+#
+# Снаружи: Cloudflare → nginx Dovtalab (deploy/nginx/tirazh.conf) → app:8000.
+# app подключён к сети dovtalab_web под именем tirazh-app; порты на хост не открыты.
+# Бот работает через webhook в app (/tg/webhook) — отдельного процесса бота нет.
+
+x-backend: &backend
+  build: ..
+  image: tirazh:latest
+  env_file:
+    - ../.env
+  environment:
+    DB_HOST: db
+    DB_PORT: 5432
+    DEV_MODE: "false"
+  logging:
+    driver: json-file
+    options:
+      max-size: "20m"
+      max-file: "5"
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: always
+    environment:
+      POSTGRES_USER: ${DB_USER}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_DB: ${DB_NAME}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      retries: 5
+      timeout: 5s
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    networks:
+      - internal
+
+  migrate:
+    <<: *backend
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+    command: alembic upgrade head
+    networks:
+      - internal
+
+  # Один воркер uvicorn: webhook-диспетчер и сессии MCP живут в памяти процесса
+  app:
+    <<: *backend
+    restart: always
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    command: >
+      uvicorn app.main:app --host 0.0.0.0 --port 8000
+      --proxy-headers --forwarded-allow-ips '*' --no-access-log
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    networks:
+      internal:
+      web:
+        aliases:
+          - tirazh-app
+
+  worker:
+    <<: *backend
+    restart: always
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    command: python -m app.worker
+    networks:
+      - internal
+
+  # Ежедневный pg_dump в ./backups (на хосте), хранится BACKUP_KEEP_DAYS дней
+  backup:
+    image: postgres:16-alpine
+    restart: always
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGHOST: db
+      PGUSER: ${DB_USER}
+      PGPASSWORD: ${DB_PASSWORD}
+      PGDATABASE: ${DB_NAME}
+      BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-14}
+    volumes:
+      - ../backups:/backups
+      - ./backup.sh:/backup.sh:ro
+    entrypoint: ["sh", "/backup.sh"]
+    networks:
+      - internal
+
+volumes:
+  db-data:
+
+networks:
+  internal:
+  web:
+    # Сеть nginx Dovtalab (compose-проект dovtalab, сеть web)
+    name: dovtalab_web
+    external: true
