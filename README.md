@@ -137,7 +137,7 @@ Cloudflare (Full strict) → nginx Dovtalab (deploy/nginx/tirazh.conf, серт�
 
 ```bash
 git clone https://github.com/k1ng-ali/tirazh.git ~/tirazh && cd ~/tirazh
-cp .env.example .env   # DEV_MODE=false, BOT_TOKEN, BOT_USERNAME, WEBHOOK_SECRET,
+cp .env.example .env   # DEV_MODE=false, BOT_TOKEN, BOT_USERNAME (без @), WEBHOOK_SECRET,
                        # PUBLIC_BASE_URL=https://tirazh.hashar.app, ALLOWED_TELEGRAM_IDS, ALERT_CHAT_ID
 docker compose -f deploy/docker-compose.prod.yml --env-file .env up -d --build
 ```

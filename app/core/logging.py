@@ -22,7 +22,7 @@ from datetime import UTC, datetime
 from app.core.config import settings
 
 # Атрибуты LogRecord, которые не являются extra-полями
-_RESERVED = set(logging.makeLogRecord({}).__dict__) | {"message", "asctime", "taskName"}
+_RESERVED = set(logging.makeLogRecord({}).__dict__) | {"message", "asctime", "taskName", "color_message"}
 
 
 class JsonFormatter(logging.Formatter):
