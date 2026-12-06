@@ -17,6 +17,7 @@ Telegram, ждёт подтверждения и публикует в кана�
 | 7 | OAuth + Telegram Login + allowlist | ✅ |
 | 8 | Деплой, webhook, коннектор в Claude | ✅ |
 | 9 | Видео в постах, загрузка медиа боту (SPEC 1.2) | ✅ |
+| 10 | Rich Message (SPEC 1.3) | ✅ |
 
 ## Запуск локально
 
@@ -118,12 +119,20 @@ npx @modelcontextprotocol/inspector   # Streamable HTTP, URL: http://127.0.0.1:8
   превью картинки сверху (только для фото по ссылке). Видео — `sendVideo`,
   подпись до 1024 символов. Файл загружается в Telegram один раз (при превью),
   дальше используется по `file_id`.
+- **Rich Message** (`format="rich"` в `create_draft` / `update_draft`): заголовки,
+  списки, таблицы, `<details>`, цитаты, до 50 фото и видео прямо в HTML
+  (`<img src>`, `<video src>`, `src` — ссылка или `upload:N`), коллажи, кнопки-ссылки,
+  до 32 768 символов. Сервис проверяет Rich HTML и лимиты Telegram, при отправке
+  подставляет `tg://photo?id=mN` и передаёт файлы по `file_id` (после первого
+  превью) или по ссылке. Превью и публикация — `sendRichMessage`, правка —
+  `editMessageText(rich_message)`. Rich-посты канала сохраняются в Rich HTML,
+  чтобы ИИ видел их стиль.
 - Правка опубликованного поста (`PostService.edit_published_post`, MCP — шаг 6):
   текст или подпись меняются в канале на месте (нужно право бота «Редактирование
   сообщений»). Сменить вид сообщения (фото ↔ текст с превью) и само медиа
   нельзя.
-- При `DEV_MODE=true`: `/testdraft [photo|long]` — тестовый черновик в первый
-  доступный канал; `/testedit <id> [photo|long|text]` — правка черновика.
+- При `DEV_MODE=true`: `/testdraft [photo|long|rich]` — тестовый черновик в первый
+  доступный канал; `/testedit <id> [photo|long|text|rich]` — правка черновика.
 
 ## Прод
 
@@ -224,13 +233,14 @@ app/
 │   └── user_service.py
 ├── telegram/
 │   ├── gateway.py    # адаптер Bot API: права, уведомления, отправка и правка поста; постоянные/временные ошибки
-│   ├── renderer.py   # вид поста: текст / фото / видео с подписью / текст с превью картинки
+│   ├── renderer.py   # вид поста: текст / фото / видео с подписью / текст с превью картинки / rich
 │   ├── media_fetcher.py # скачивание фото и видео по URL с защитой от SSRF
 │   ├── preview_keyboard.py # кнопки превью, callback data с ревизией
 │   ├── links.py      # ссылка t.me на пост
 │   ├── oidc.py       # вход через Telegram OpenID Connect: ссылка с PKCE, обмен кода, проверка id_token
 │   ├── login_widget.py # проверка подписи Telegram Login Widget
 │   ├── formatting.py # проверка и очистка HTML под Telegram, лимиты 4096/1024
+│   ├── rich.py       # Rich Message: проверка Rich HTML и лимитов, медиа по tg://…?id=, ответ Telegram → HTML
 │   └── texts.py      # тексты бота
 ├── bot/
 │   ├── __main__.py   # python -m app.bot — long polling

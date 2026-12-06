@@ -25,11 +25,14 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     InputMediaPhoto,
     InputMediaVideo,
+    InputRichMessage,
+    InputRichMessageMedia,
     LinkPreviewOptions,
     Message,
 )
 
 from app.telegram.renderer import RenderedPost, RenderModeEnum
+from app.telegram.rich import media_file_ids, with_media_refs
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +46,10 @@ class DeliveryError(Exception):
     не нажимал /start, бот удалён из канала, чат не найден, плохой запрос.
     Повтор не поможет.
     """
+
+
+class RejectedError(DeliveryError):
+    """400 Bad Request: Telegram не принял само сообщение (разметка, медиа) — надо править пост."""
 
 
 class TransientDeliveryError(DeliveryError):
@@ -65,6 +72,8 @@ def _delivery_error(exc: TelegramAPIError) -> DeliveryError:
         return DeliveryError(str(exc))
     if isinstance(exc, TelegramNetworkError | TelegramServerError):
         return TransientDeliveryError(str(exc))
+    if isinstance(exc, TelegramBadRequest):
+        return RejectedError(str(exc))
     return DeliveryError(str(exc))
 
 
@@ -77,6 +86,8 @@ class SentMessage:
     message_id: int
     # file_id фото или видео из ответа — чтобы не загружать файл повторно
     file_id: str | None = None
+    # Для rich-сообщения — file_id его фото и видео по порядку
+    media_file_ids: tuple[str, ...] = ()
 
 
 def _link_preview(rendered: RenderedPost) -> LinkPreviewOptions:
@@ -105,6 +116,21 @@ def _input_media(rendered: RenderedPost, media_bytes: bytes | None) -> InputMedi
     return InputMediaPhoto(media=_media_file(rendered, media_bytes), caption=caption, parse_mode="HTML")
 
 
+def _rich_message(rendered: RenderedPost) -> InputRichMessage:
+    """HTML с tg://…?id=mN вместо src и файлы к этим id (file_id или URL)."""
+    html, ids = with_media_refs(rendered.html)
+    if len(ids) != len(rendered.rich_media):
+        raise RejectedError(f"Rich post has {len(ids)} media tags but {len(rendered.rich_media)} media files")
+    media = []
+    for media_id, item in zip(ids, rendered.rich_media, strict=True):
+        if item.kind == "video":
+            input_media = InputMediaVideo(media=item.source, supports_streaming=True)
+        else:
+            input_media = InputMediaPhoto(media=item.source)
+        media.append(InputRichMessageMedia(id=media_id, media=input_media))
+    return InputRichMessage(html=html, media=media or None)
+
+
 def _timeout(media_bytes: bytes | None) -> int | None:
     return UPLOAD_TIMEOUT_SECONDS if media_bytes is not None else None
 
@@ -117,7 +143,8 @@ def _sent(message: Message | bool) -> SentMessage | None:
         file_id = message.photo[-1].file_id
     elif message.video is not None:
         file_id = message.video.file_id
-    return SentMessage(message_id=message.message_id, file_id=file_id)
+    rich_ids = tuple(media_file_ids(message.rich_message)) if message.rich_message is not None else ()
+    return SentMessage(message_id=message.message_id, file_id=file_id, media_file_ids=rich_ids)
 
 
 def _member_list_inaccessible(exc: TelegramBadRequest) -> bool:
@@ -239,6 +266,10 @@ class TelegramGateway:
                     reply_markup=reply_markup,
                     request_timeout=_timeout(media_bytes),
                 )
+            elif rendered.mode == RenderModeEnum.rich:
+                message = await self.bot.send_rich_message(
+                    chat_id=chat_id, rich_message=_rich_message(rendered), reply_markup=reply_markup
+                )
             elif rendered.mode == RenderModeEnum.video:
                 message = await self.bot.send_video(
                     chat_id=chat_id,
@@ -276,7 +307,14 @@ class TelegramGateway:
         мог смениться); keep_media=True — только подпись (опубликованный пост).
         """
         try:
-            if not rendered.has_media_file:
+            if rendered.mode == RenderModeEnum.rich:
+                message = await self.bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    rich_message=_rich_message(rendered),
+                    reply_markup=reply_markup,
+                )
+            elif not rendered.has_media_file:
                 message = await self.bot.edit_message_text(
                     chat_id=chat_id,
                     message_id=message_id,

@@ -4,7 +4,8 @@
 - channel_post / edited_channel_post — всё, что выходит в привязанном канале;
 - пересланные автором старые посты — Bot API не отдаёт историю до добавления бота.
 
-Текст хранится в HTML (Message.html_text), чтобы ИИ видел форматирование.
+Текст хранится в HTML (Message.html_text), чтобы ИИ видел форматирование;
+rich-сообщения — в Rich HTML с format=rich (SPEC 1.3).
 """
 
 from datetime import datetime
@@ -12,6 +13,7 @@ from datetime import datetime
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.enums.channel import ImportOutcomeEnum
+from app.enums.post_format import PostFormatEnum
 from app.repositories.channel_member_repo import ChannelMemberRepository
 from app.repositories.channel_repo import ChannelRepository
 from app.repositories.post_repo import PostRepository
@@ -35,6 +37,7 @@ class ChannelPostService:
         telegram_message_id: int,
         text: str,
         published_at: datetime,
+        post_format: str = PostFormatEnum.text.value,
     ) -> bool:
         """False — канал не привязан или пост без текста (сохранять нечего)."""
         if not text.strip():
@@ -52,6 +55,7 @@ class ChannelPostService:
             telegram_message_id=telegram_message_id,
             text=text,
             published_at=published_at,
+            post_format=post_format,
         )
         await self.db.commit()
         return True
@@ -63,6 +67,7 @@ class ChannelPostService:
         telegram_message_id: int,
         text: str,
         published_at: datetime,
+        post_format: str = PostFormatEnum.text.value,
     ) -> ImportOutcomeEnum:
         if not is_telegram_id_allowed(actor_telegram_id):
             return ImportOutcomeEnum.not_allowed
@@ -84,6 +89,7 @@ class ChannelPostService:
             telegram_message_id=telegram_message_id,
             text=text,
             published_at=published_at,
+            post_format=post_format,
         )
         await self.db.commit()
         return ImportOutcomeEnum.saved if inserted else ImportOutcomeEnum.duplicate

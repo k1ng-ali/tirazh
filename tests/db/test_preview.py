@@ -39,7 +39,8 @@ class PreviewTelegram(FakeTelegram):
         self.next_id += 1
         # Как Telegram: у отправленного фото или видео появляется file_id
         file_id = "file-xyz" if rendered.has_media_file else None
-        return SentMessage(message_id=self.next_id, file_id=file_id)
+        rich_ids = tuple(f"rich-file-{i}" for i in range(len(rendered.rich_media)))
+        return SentMessage(message_id=self.next_id, file_id=file_id, media_file_ids=rich_ids)
 
     async def _edit(
         self, chat_id, message_id, rendered, reply_markup=None, media_bytes=None, keep_media=False

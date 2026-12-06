@@ -20,12 +20,14 @@ approved_revision == revision. Без require_approval пост подтверж
 Отправку в канал делает издатель (PublisherService, воркер шага 5).
 """
 
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import ConflictError, InvalidInputError, NotFoundError, StalePreviewError
 from app.enums.post_event_type import PostEventTypeEnum as E
+from app.enums.post_format import PostFormatEnum as F
 from app.enums.post_source import PostSourceEnum
 from app.enums.post_status import PostStatusEnum as S
 from app.models.channel import Channel
@@ -41,12 +43,13 @@ from app.schemas.media import MediaIn, MediaOut
 from app.schemas.post import DraftCreateIn, DraftUpdateIn, PostOut, PostWithWarningsOut, RecentPostOut
 from app.services.media_upload_service import MediaUploadService
 from app.services.post_state import ensure_editable, ensure_transition
-from app.services.preview_service import PreviewService
+from app.services.preview_service import PreviewService, remember_file_ids
 from app.telegram.formatting import CAPTION_LIMIT, MediaSpec, validate_post_content
 from app.telegram.gateway import DeliveryError, ReplaceNeededError, TelegramGateway
 from app.telegram.links import post_link
 from app.telegram.preview_keyboard import status_text
 from app.telegram.renderer import RenderModeEnum, render_post
+from app.telegram.rich import RichMediaRef, sanitize_rich_html
 
 RECENT_POSTS_LIMIT = 20
 POST_NOT_FOUND_HINT = "Call list_posts to see your drafts and scheduled posts."
@@ -67,6 +70,15 @@ _MODE_CHANGE_HINT = {
     ),
     RenderModeEnum.text: "Media can't be added to a published post. Create a new post with create_draft.",
 }
+
+
+@dataclass
+class _Content:
+    """Проверенные текст и медиа поста."""
+
+    html: str
+    media: list[PostMedia]
+    warnings: list[str]
 
 
 def _media_spec(media: list[PostMedia]) -> MediaSpec | None:
@@ -120,21 +132,21 @@ class PostService:
         await self.policy.ensure_can_post(user, channel)
         await self.quota.check_create_draft(user)
 
-        media = await self._resolve_media(user, payload.media)
-        formatted = validate_post_content(payload.text, _media_spec(media))
+        content = await self._content(user, payload.format, payload.text, payload.media, current=[])
         publish_at = validate_publish_at(payload.publish_at)
-        media_bytes = await self._fetch_media(media)
+        media_bytes = await self._fetch_media(content.media) if payload.format == F.text else None
 
         post = await self.repo.create(
             channel_id=channel.id,
             author_user_id=user.id,
-            text=formatted.html,
-            media=media,
+            text=content.html,
+            post_format=payload.format.value,
+            media=content.media,
             publish_at=publish_at,
         )
-        await self._log(post, user, E.created, revision=post.revision)
+        await self._log(post, user, E.created, revision=post.revision, format=post.format)
         await self.db.commit()
-        warnings = formatted.warnings + await self._show_preview(post, channel, media_bytes)
+        warnings = content.warnings + await self._show_preview(post, channel, media_bytes)
         return PostWithWarningsOut(post=self._out(post, channel), warnings=warnings)
 
     async def update_draft(self, user_id: int, post_id: int, payload: DraftUpdateIn) -> PostWithWarningsOut:
@@ -143,24 +155,32 @@ class PostService:
         await self.policy.ensure_can_post(user, channel)
 
         fields = payload.model_fields_set
+        post_format = payload.format or F(post.format)
+        format_changed = post_format.value != post.format
+        if format_changed and payload.text is None:
+            raise InvalidInputError(
+                f"Changing the format to {post_format.value} needs the whole text in that format",
+                hint="Pass text together with format: Telegram HTML for text, Rich HTML for rich.",
+            )
         text = payload.text if payload.text is not None else post.text
-        new_media = None
-        if payload.media_changed:
-            resolved = await self._resolve_media(user, payload.media)
-            if _media_key(resolved) != _media_key(post.media):
-                new_media = resolved
-        formatted = validate_post_content(
-            text, _media_spec(new_media if new_media is not None else post.media)
+        # Медиа rich-поста живёт в его HTML: при переходе в text оно не переносится
+        current = [] if format_changed and post_format == F.text else list(post.media)
+        content = await self._content(
+            user, post_format, text, payload.media if payload.media_changed else None, current
         )
+        media_changed = _media_key(content.media) != _media_key(post.media)
 
         changes: dict[str, object] = {}
         media_bytes = None
-        if formatted.html != post.text:
-            changes["text"] = formatted.html
-        if new_media is not None:
+        if content.html != post.text:
+            changes["text"] = content.html
+        if format_changed:
+            changes["format"] = post_format.value
+        if media_changed:
             # Новое медиа по URL проверяется до сохранения: битая ссылка — ошибка сразу
-            media_bytes = await self._fetch_media(new_media)
-            changes["media"] = new_media
+            if post_format == F.text:
+                media_bytes = await self._fetch_media(content.media)
+            changes["media"] = content.media
         if "publish_at" in fields:
             publish_at = validate_publish_at(payload.publish_at)
             if publish_at != post.publish_at:
@@ -168,7 +188,7 @@ class PostService:
 
         if not changes:
             return PostWithWarningsOut(
-                post=self._out(post, channel), warnings=formatted.warnings + ["Nothing changed."]
+                post=self._out(post, channel), warnings=content.warnings + ["Nothing changed."]
             )
 
         for name, value in changes.items():
@@ -194,8 +214,8 @@ class PostService:
             post.error = None
         await self._move(post, user, target, E.updated, revision=post.revision, fields=sorted(changes))
         await self.db.commit()
-        warnings = formatted.warnings + await self._show_preview(
-            post, channel, media_bytes, media_changed=new_media is not None
+        warnings = content.warnings + await self._show_preview(
+            post, channel, media_bytes, media_changed=media_changed
         )
         return PostWithWarningsOut(post=self._out(post, channel), warnings=warnings)
 
@@ -253,7 +273,8 @@ class PostService:
         editMessageCaption — по виду сообщения). Статус не меняется, ревизия растёт.
 
         Вид сообщения в Telegram сменить нельзя: пост-фото не станет текстом с
-        превью картинки и наоборот — такая правка отклоняется. Медиа не меняется.
+        превью картинки и наоборот — такая правка отклоняется. Медиа text-поста не
+        меняется; у rich-поста медиа — часть HTML и меняется вместе с ним.
         """
         user, post, channel = await self._load_for_change(user_id, post_id)
         if post.status != S.published.value or post.telegram_message_id is None:
@@ -263,19 +284,20 @@ class PostService:
             )
         await self.policy.ensure_can_edit(user, channel)
 
-        media = post.media[0] if post.media else None
-        current = render_post(post.text, media)
+        post_format = F(post.format)
+        current = render_post(post.text, post.media, post.format)
         try:
-            formatted = validate_post_content(text, _media_spec(post.media))
+            content = await self._content(user, post_format, text, None, list(post.media))
         except InvalidInputError as exc:
             if current.mode in {RenderModeEnum.photo, RenderModeEnum.video}:
                 # Слишком длинная подпись: подсказка про вид поста понятнее общей
                 raise InvalidInputError(exc.message, hint=_MODE_CHANGE_HINT[current.mode]) from exc
             raise
-        if formatted.html == post.text:
+        media_changed = _media_key(content.media) != _media_key(post.media)
+        if content.html == post.text and not media_changed:
             return PostWithWarningsOut(post=self._out(post, channel), warnings=["Nothing changed."])
 
-        rendered = render_post(formatted.html, media)
+        rendered = render_post(content.html, content.media, post.format)
         if rendered.mode != current.mode:
             raise InvalidInputError(
                 "This edit would change the message type, Telegram can't do that for a published post",
@@ -283,7 +305,7 @@ class PostService:
             )
 
         try:
-            await self.tg.edit_rendered(
+            sent = await self.tg.edit_rendered(
                 channel.telegram_chat_id, post.telegram_message_id, rendered, keep_media=True
             )
         except ReplaceNeededError as exc:
@@ -296,12 +318,15 @@ class PostService:
                 f"Telegram refused to edit the message: {exc}", hint="Try again in a minute."
             ) from exc
 
-        post.text = formatted.html
+        post.text = content.html
+        if media_changed:
+            await self.repo.replace_media(post, content.media)
+        remember_file_ids(post, sent)
         post.revision += 1
         post.error = None
         await self._log(post, user, E.edited, revision=post.revision)
         await self.db.commit()
-        warnings = formatted.warnings + await self._show_preview(post, channel)
+        warnings = content.warnings + await self._show_preview(post, channel)
         return PostWithWarningsOut(post=self._out(post, channel), warnings=warnings)
 
     # ─── Чтение ───────────────────────────────────────────────────────────────
@@ -334,6 +359,7 @@ class PostService:
         return [
             RecentPostOut(
                 text=post.text,
+                format=post.format,
                 source=post.source,
                 published_at=post.published_at,
                 link=post_link(channel, post.telegram_message_id),
@@ -384,6 +410,65 @@ class PostService:
         await self.db.commit()
         warnings = await self._show_preview(post, channel)
         return PostWithWarningsOut(post=self._out(post, channel), warnings=warnings)
+
+    async def _content(
+        self,
+        user: User,
+        post_format: F,
+        text: str,
+        media_in: list[MediaIn] | None,
+        current: list[PostMedia],
+    ) -> "_Content":
+        """
+        Текст и медиа поста в своём формате, проверенные до сохранения.
+
+        - text: Telegram HTML + не больше одного медиа из media_in; media_in=None —
+          остаётся current.
+        - rich: Rich HTML, медиа — <img>/<video> из самого HTML; file_id уже
+          отправленных файлов берутся из current.
+        """
+        if post_format == F.rich:
+            if media_in:
+                raise InvalidInputError(
+                    "The media parameter is not used for rich posts",
+                    hint='Put photos and videos into the HTML: <img src="..."/>, <video src="..."></video>; '
+                    "src is a direct https link or upload:N.",
+                )
+            rich = sanitize_rich_html(text)
+            media = await self._rich_media(user, rich.media, reuse=current)
+            return _Content(html=rich.html, media=media, warnings=rich.warnings)
+
+        media = current
+        if media_in is not None:
+            resolved = await self._resolve_media(user, media_in)
+            if _media_key(resolved) != _media_key(current):
+                media = resolved
+        formatted = validate_post_content(text, _media_spec(media))
+        return _Content(html=formatted.html, media=media, warnings=formatted.warnings)
+
+    async def _rich_media(
+        self, user: User, refs: list[RichMediaRef], reuse: list[PostMedia]
+    ) -> list[PostMedia]:
+        """<img>/<video> rich-поста → PostMedia по порядку; уже загруженные файлы — по file_id."""
+        known = {(item.kind, item.url, item.upload_id): item.file_id for item in reuse if item.file_id}
+        media = []
+        for position, ref in enumerate(refs):
+            file_id = known.get((ref.kind, ref.url, ref.upload_id))
+            if ref.upload_id is not None:
+                upload = await self.uploads.get(user.id, ref.upload_id)
+                if upload.kind != ref.kind:
+                    tag = "<video>" if upload.kind == "video" else "<img>"
+                    raise InvalidInputError(
+                        f"Upload {upload.id} is a {upload.kind}, not a {ref.kind}",
+                        hint=f'Use {tag} for it: src="upload:{upload.id}".',
+                    )
+                file_id = upload.file_id
+            media.append(
+                PostMedia(
+                    position=position, kind=ref.kind, url=ref.url, upload_id=ref.upload_id, file_id=file_id
+                )
+            )
+        return media
 
     async def _resolve_media(self, user: User, items: list[MediaIn]) -> list[PostMedia]:
         """MediaIn → несохранённые PostMedia. Загрузка — только своя."""
@@ -475,6 +560,7 @@ class PostService:
             source=post.source,
             status=post.status,
             text=post.text,
+            format=post.format,
             media=[MediaOut(type=item.kind, url=item.url, upload_id=item.upload_id) for item in post.media],
             publish_at=post.publish_at,
             published_at=post.published_at,

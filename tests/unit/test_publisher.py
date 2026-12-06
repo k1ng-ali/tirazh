@@ -19,6 +19,7 @@ from app.services.publisher_service import PublishError, PublisherService
 from app.telegram.gateway import (
     UPLOAD_TIMEOUT_SECONDS,
     DeliveryError,
+    RejectedError,
     RetryAfterError,
     SentMessage,
     TelegramGateway,
@@ -46,7 +47,9 @@ def test_network_and_server_errors_are_transient(exc_class):
 @pytest.mark.parametrize("exc_class", [TelegramBadRequest, TelegramForbiddenError, TelegramEntityTooLarge])
 def test_rejections_are_permanent(exc_class):
     error = _delivery_error(exc_class(METHOD, "Bad Request: chat not found"))
-    assert type(error) is DeliveryError
+    assert isinstance(error, DeliveryError) and not isinstance(error, TransientDeliveryError)
+    # 400 — Telegram не принял само сообщение: превью подскажет ИИ исправить пост
+    assert isinstance(error, RejectedError) == (exc_class is TelegramBadRequest)
 
 
 @pytest.mark.asyncio
@@ -56,11 +59,11 @@ async def test_send_rendered_wraps_aiogram_errors():
     bot = MagicMock()
     bot.send_message = AsyncMock(side_effect=TelegramRetryAfter(METHOD, "flood", retry_after=3))
     with pytest.raises(RetryAfterError):
-        await TelegramGateway(bot).send_rendered(1, render_post("hi", None))
+        await TelegramGateway(bot).send_rendered(1, render_post("hi"))
 
     bot.send_message = AsyncMock(side_effect=TelegramForbiddenError(METHOD, "bot was kicked"))
     with pytest.raises(DeliveryError) as info:
-        await TelegramGateway(bot).send_rendered(1, render_post("hi", None))
+        await TelegramGateway(bot).send_rendered(1, render_post("hi"))
     assert not isinstance(info.value, TransientDeliveryError)
 
 
@@ -72,7 +75,7 @@ def video_rendered(file_id=None, url="https://example.com/v.mp4"):
 
     from app.telegram.renderer import render_post
 
-    return render_post("<b>hi</b>", SimpleNamespace(kind="video", url=url, file_id=file_id))
+    return render_post("<b>hi</b>", [SimpleNamespace(kind="video", url=url, file_id=file_id)])
 
 
 @pytest.mark.asyncio
@@ -80,7 +83,7 @@ async def test_send_video_uploads_bytes_and_returns_file_id():
     from aiogram.types import BufferedInputFile
 
     bot = MagicMock()
-    message = MagicMock(spec=Message, message_id=9, photo=None)
+    message = MagicMock(spec=Message, message_id=9, photo=None, rich_message=None)
     message.video = MagicMock(file_id="vid-file")
     bot.send_video = AsyncMock(return_value=message)
 

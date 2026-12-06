@@ -3,7 +3,7 @@ from aiogram.enums import ChatType
 from aiogram.types import Message, MessageOriginChannel
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.bot.handlers.channel_posts import message_html
+from app.bot.handlers.channel_posts import message_format, message_html
 from app.enums.media import MediaKindEnum
 from app.services.channel_post_service import ChannelPostService
 from app.services.media_upload_service import MediaUploadService, TelegramFileIn
@@ -23,6 +23,7 @@ async def on_forwarded_post(message: Message, db: AsyncSession):
         telegram_message_id=origin.message_id,
         text=message_html(message),
         published_at=origin.date,
+        post_format=message_format(message),
     )
     reply = texts.import_result(outcome, origin.chat.title)
     if reply:

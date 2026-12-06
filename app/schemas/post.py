@@ -3,6 +3,7 @@ from datetime import datetime
 from pydantic import BaseModel, Field, model_validator
 
 from app.enums.media import MediaKindEnum
+from app.enums.post_format import PostFormatEnum
 from app.schemas.media import MediaIn, MediaOut
 
 # Пока у поста одно медиа (SPEC 1.2); альбомы и Rich Message поднимут лимит
@@ -15,8 +16,9 @@ def _image_as_media(image_url: str | None) -> list[MediaIn]:
 
 class DraftCreateIn(BaseModel):
     channel_id: int
-    # HTML-разметка Telegram
+    # HTML-разметка Telegram (format=text) или Rich HTML (format=rich, SPEC 1.3)
     text: str
+    format: PostFormatEnum = PostFormatEnum.text
     media: list[MediaIn] = Field(default_factory=list, max_length=MAX_MEDIA)
     # Старый способ задать картинку (до SPEC 1.2) — превращается в media
     image_url: str | None = None
@@ -39,6 +41,8 @@ class DraftUpdateIn(BaseModel):
     """
 
     text: str | None = None
+    # Смена формата — только вместе с новым текстом в этом формате
+    format: PostFormatEnum | None = None
     media: list[MediaIn] | None = Field(default=None, max_length=MAX_MEDIA)
     image_url: str | None = None
     publish_at: datetime | None = None
@@ -64,6 +68,7 @@ class PostOut(BaseModel):
     source: str
     status: str
     text: str
+    format: str = PostFormatEnum.text.value
     media: list[MediaOut] = Field(default_factory=list)
     publish_at: datetime | None = None
     published_at: datetime | None = None
@@ -84,6 +89,7 @@ class PostWithWarningsOut(BaseModel):
 
 class RecentPostOut(BaseModel):
     text: str
+    format: str = PostFormatEnum.text.value
     source: str
     published_at: datetime | None = None
     link: str | None = None

@@ -2,7 +2,8 @@
 
 > Версия 1.1 (4 декабря 2026). Отличия от версии 1.0 собраны в разделе
 > «Изменения в версии 1.1» в конце документа, а в тексте помечены **[1.1]**.
-> Изменения версии 1.2 (видео и загрузка медиа боту) помечены **[1.2]**.
+> Изменения версии 1.2 (видео и загрузка медиа боту) помечены **[1.2]**,
+> версии 1.3 (Rich Message) — **[1.3]**.
 
 ## Идея и цель
 
@@ -77,13 +78,15 @@ Telegram-канала. Автор присылает сырую мысль те�
   написанием поста.
 - Текст с HTML-разметкой Telegram и одно медиа: картинка или видео — по URL
   или загруженное автором боту (**[1.2]**, см. «Медиа»).
+- **[1.3]** Rich Message (Bot API 10.1+): заголовки, списки, таблицы,
+  сворачиваемые блоки, до 50 фото и видео в одном посте, коллажи.
 - Правка уже опубликованного поста.
 - Журнал событий и базовые логи.
 
 **Не входит (будет позже):**
 
 - Открытая регистрация, онбординг чужих пользователей, оплата и тарифы.
-- Альбомы, файлы, опросы; Rich Message (Bot API 10.1+).
+- Альбомы обычными сообщениями (`sendMediaGroup`), файлы, аудио, опросы.
 - Статистика просмотров и аналитика.
 - Веб-панель и Mini App.
 - Подключение собственного бота клиента (свой токен).
@@ -175,6 +178,34 @@ Telegram (4096 символов на текст, 1024 на подпись к ф�
 - Превью правится через `editMessageMedia` (медиа и подпись разом);
   `edit_published_post` меняет только подпись (`editMessageCaption`).
 
+### [1.3] Rich Message
+
+- У поста есть формат (`posts.format`): `text` — обычное сообщение, `rich` —
+  `sendRichMessage` с полем `html` (Rich HTML style из документации Bot API).
+  Формат выбирает ИИ (параметр `format` в `create_draft` / `update_draft`);
+  сам сервис формат не меняет — у подписчиков на старых версиях Telegram
+  rich-пост может не отображаться.
+- Rich HTML проверяется сервисом: только теги и атрибуты из документации,
+  закрытые теги, лимиты Telegram (32 768 символов, 500 блоков, 16 уровней
+  вложенности, 50 медиа, 20 колонок в таблице). Неизвестные теги вырезаются с
+  предупреждением, сломанная разметка и превышение лимитов — ошибка ИИ.
+- Медиа — внутри HTML: `<img src>` (фото) и `<video src>` (видео), `src` —
+  публичный URL или `upload:N` (загрузка автора). Аудио и документы пока не
+  поддерживаются. Параметр `media` для rich-поста не используется.
+- Медиа rich-поста хранятся в `post_media` в порядке появления в HTML. При
+  отправке `src` заменяется на `tg://photo?id=mN` / `tg://video?id=mN`, а файл
+  передаётся в `InputRichMessage.media`: по `file_id`, если он уже есть, иначе
+  по URL (файл скачивает Telegram: фото до 5 МБ, видео до 20 МБ). После первого
+  превью `file_id` берутся из ответа и дальше используются при публикации.
+- Кнопки внутри поста (`<tg-button>`) — только `type="url"`: в канале кнопки
+  с callback не работают.
+- Превью rich-поста — тоже rich-сообщение с кнопками превью (`reply_markup`),
+  правка на месте через `editMessageText(rich_message)`.
+- Опубликованный rich-пост правится через `editMessageText(rich_message)`;
+  сменить формат опубликованного поста нельзя.
+- Rich-посты канала (`channel_post` с `rich_message`) сохраняются как Rich HTML
+  (медиа — пометками `[photo]` / `[video]`), чтобы ИИ видел их стиль.
+
 ## Модель данных
 
 Восемь таблиц домена (**[1.2]** `post_media`, `media_uploads`) и таблицы OAuth в MVP, ещё до трёх добавятся на этапе
@@ -186,7 +217,7 @@ Telegram (4096 символов на текст, 1024 на подпись к ф�
 | `channels` | id, telegram_chat_id (уникальный), title, username, bot_status (`administrator` / `left` / `kicked`), bot_can_post, **[1.1]** bot_can_edit, added_at | Канал и права бота в нём |
 | `channel_members` | user_id, channel_id, role (`owner` / `admin`), can_post, verified_at, **[1.1]** revoked_at | Кто из пользователей управляет каналом. Многие-ко-многим с самого начала |
 | `channel_profiles` | channel_id, language, tone, rubrics (JSON), hashtags (JSON), rules (текст), examples (JSON) | Стайлгайд для ИИ |
-| `posts` | id, channel_id, author_user_id, status, text, parse_mode, publish_at, published_at, telegram_message_id, preview_message_id, **[1.1]** revision, approved_revision, approved_at, approved_by_user_id, source (`service` / `channel` / `import`), error, attempts, created_at, updated_at | Черновики, очередь, опубликованные и сохранённые из канала посты |
+| `posts` | id, channel_id, author_user_id, status, text, parse_mode, **[1.3]** format, publish_at, published_at, telegram_message_id, preview_message_id, **[1.1]** revision, approved_revision, approved_at, approved_by_user_id, source (`service` / `channel` / `import`), error, attempts, created_at, updated_at | Черновики, очередь, опубликованные и сохранённые из канала посты |
 | **[1.2]** `post_media` | id, post_id, position, kind (`photo` / `video`), url, upload_id, file_id | Медиа поста; заменило `posts.image_url` и `image_file_id` |
 | **[1.2]** `media_uploads` | id, user_id, kind, file_id, file_unique_id, width, height, duration, file_size, mime_type, created_at | Фото и видео, присланные автором боту |
 | `post_events` | id, post_id, user_id, type, payload (JSON), created_at | Журнал: кто, что и когда сделал |
@@ -396,3 +427,11 @@ MVP готов, когда все пункты ниже выполняются �
 3. Загрузка медиа прямо боту (`media_uploads`), инструмент `list_uploads`.
 4. В `create_draft` / `update_draft` вместо `image_url` — `media`
    (`{"type", "url"}` или `{"upload_id"}`), `remove_image` → `remove_media`.
+
+## Изменения в версии 1.3
+
+1. Rich Message: `posts.format` (`text` / `rich`), параметр `format` в
+   `create_draft` / `update_draft`, проверка Rich HTML и лимитов.
+2. Медиа rich-поста — внутри HTML (`<img>`, `<video>`, `src` — URL или
+   `upload:N`), хранятся в `post_media` по порядку.
+3. Rich-посты канала сохраняются как Rich HTML для `get_recent_posts`.

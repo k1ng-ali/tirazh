@@ -16,6 +16,7 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
 from app.core.config import settings
+from app.enums.post_format import PostFormatEnum
 from app.mcp_server import context
 from app.mcp_server.context import mcp_lifespan, tool_scope
 from app.repositories.user_repo import UserRepository
@@ -48,6 +49,22 @@ A post can have one photo or video (the media field):
 - {"upload_id": N} — a photo or video the user sent to the bot in Telegram (any size). When the
   user says they sent a file to the bot, or mentions "медиа #N", call list_uploads. The text limit
   is 1024 characters for both photos and videos.
+
+Rich posts (format="rich", Telegram rich messages): headings, lists, tables, collapsible blocks and
+up to 50 photos/videos in one post, up to 32768 characters. Use them for long reads, guides,
+checklists, comparisons — or when the user asks. Old Telegram apps may not show rich posts, so
+keep format="text" for short everyday posts unless the user wants rich. Recent posts with
+format="rich" show the channel already uses them.
+Rich HTML: <h1>-<h6>, <p> for every paragraph (plain newlines are not paragraphs), <b>, <i>, <u>,
+<s>, <code>, <mark>, <sub>, <sup>, <tg-spoiler>, <a href>, <ul>/<ol>/<li> (<li><input
+type="checkbox" checked> for checklists), <blockquote> (<blockquote expandable>, <cite>),
+<aside> (pull quote), <pre><code class="language-python">, <hr/>, <table bordered striped> with
+<tr>/<th>/<td> and <caption>, <details><summary>Title</summary>...</details>, <footer>.
+Media is placed in the HTML, not in the media parameter: <img src="..."/>, <video
+src="..."></video>, with a caption: <figure><img src="..."/><figcaption>Caption</figcaption></figure>,
+several in a grid: <tg-collage><img src="..."/><img src="..."/></tg-collage>. src is a direct
+https link (photo up to 5 MB, video up to 20 MB — Telegram downloads it) or upload:N for a file the
+user sent to the bot. Buttons: <tg-button type="url" url="https://...">Text</tg-button> (only url).
 
 Times are ISO 8601 with an offset. list_channels returns the user's timezone and current time —
 use them to turn "tomorrow at 9" into an exact timestamp.
@@ -93,7 +110,14 @@ ChannelId = Annotated[int, Field(description="Channel id from list_channels.")]
 PostId = Annotated[int, Field(description="Post id from create_draft or list_posts.")]
 PostText = Annotated[
     str,
-    Field(description="Post text in Telegram HTML (see server instructions for allowed tags and limits)."),
+    Field(
+        description="Post text: Telegram HTML for format=text, Rich HTML for format=rich "
+        "(see server instructions for allowed tags and limits)."
+    ),
+]
+PostFormat = Annotated[
+    PostFormatEnum,
+    Field(description='"text" — a regular post (default); "rich" — a rich message, see server instructions.'),
 ]
 PUBLISH_AT_HELP = "ISO 8601 with offset, e.g. 2026-12-05T09:00:00+05:00. Must be in the future."
 PublishAt = Annotated[datetime | None, Field(description=PUBLISH_AT_HELP)]
@@ -208,15 +232,20 @@ async def create_draft(
     channel_id: ChannelId,
     text: PostText,
     ctx: Context,
+    format: PostFormat = PostFormatEnum.text,
     media: Media = None,
     publish_at: PublishAt = None,
 ) -> PostWithWarningsOut:
     """Create a draft and send its exact preview to the user in the Telegram bot.
 
     Nothing is published yet. publish_at only proposes a time: the preview offers a button to
-    confirm it. Read the returned warnings — the service may have removed unsupported tags.
+    confirm it. Read the returned warnings — the service may have removed unsupported tags, and
+    "Telegram rejected the preview" means the post must be fixed with update_draft.
+    For format="rich" put media into the HTML; the media parameter is for text posts only.
     """
-    payload = DraftCreateIn(channel_id=channel_id, text=text, media=media or [], publish_at=publish_at)
+    payload = DraftCreateIn(
+        channel_id=channel_id, text=text, format=format, media=media or [], publish_at=publish_at
+    )
     async with tool_scope(ctx) as scope:
         return await build_post_service(scope.db, scope.tg).create_draft(scope.user_id, payload)
 
@@ -225,7 +254,13 @@ async def create_draft(
 async def update_draft(
     post_id: PostId,
     ctx: Context,
-    text: Annotated[str | None, Field(description="New full text in Telegram HTML.")] = None,
+    text: Annotated[
+        str | None, Field(description="New full text, in the post's format (Telegram HTML or Rich HTML).")
+    ] = None,
+    format: Annotated[
+        PostFormatEnum | None,
+        Field(description="Switch between text and rich. Needs text in the new format."),
+    ] = None,
     media: Annotated[
         list[MediaIn] | None,
         Field(
@@ -243,6 +278,8 @@ async def update_draft(
     fields: dict = {}
     if text is not None:
         fields["text"] = text
+    if format is not None:
+        fields["format"] = format
     if remove_media:
         fields["media"] = []
     elif media is not None:
@@ -326,8 +363,9 @@ async def cancel_post(post_id: PostId, ctx: Context) -> PostOut:
 async def edit_published_post(post_id: PostId, text: PostText, ctx: Context) -> PostWithWarningsOut:
     """Fix the text of a post already published in the channel. The change is visible to subscribers at once.
 
-    A post sent as a photo or video keeps its caption limit of 1024 characters; the media can't be
-    changed. Ask the user before editing a published post.
+    Pass the whole new text in the post's format. A post sent as a photo or video keeps its caption
+    limit of 1024 characters and its media; a rich post can change its media in the HTML. The
+    format can't be changed. Ask the user before editing a published post.
     """
     async with tool_scope(ctx) as scope:
         return await build_post_service(scope.db, scope.tg).edit_published_post(scope.user_id, post_id, text)
