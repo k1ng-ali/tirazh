@@ -1,7 +1,7 @@
 """
 Бот на long polling (локальная разработка): python -m app.bot
 
-В проде апдейты придут через webhook в FastAPI (шаг 8), диспетчер тот же.
+В проде апдейты приходят через webhook в FastAPI (/tg/webhook), диспетчер тот же.
 Одновременно может работать только один polling-процесс на токен.
 """
 
@@ -14,16 +14,17 @@ from aiogram.enums import ParseMode
 
 from app.bot.dispatcher import build_dispatcher
 from app.core.config import settings
+from app.core.logging import setup_logging
 from app.telegram.gateway import TelegramGateway
 
 
 async def main() -> None:
-    logging.basicConfig(
-        level=settings.LOG_LEVEL,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
+    setup_logging("bot")
     if not settings.BOT_TOKEN:
         raise SystemExit("BOT_TOKEN is not set")
+    if settings.webhook_enabled:
+        # polling снял бы webhook, который ставит API
+        raise SystemExit("Webhook mode is on (WEBHOOK_SECRET + https PUBLIC_BASE_URL): updates go to the API")
 
     bot = Bot(settings.BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = build_dispatcher(tg=TelegramGateway(bot))

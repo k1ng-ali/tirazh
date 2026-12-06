@@ -1,5 +1,5 @@
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, Request
@@ -7,6 +7,8 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.telegram_webhook import router as webhook_router
+from app.api.telegram_webhook import webhook_lifespan
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.errors import (
@@ -17,6 +19,9 @@ from app.core.errors import (
     PermissionDeniedError,
     QuotaExceededError,
 )
+from app.core.logging import setup_logging
+
+setup_logging("api")
 
 DEV_MODE = settings.DEV_MODE
 
@@ -49,10 +54,11 @@ if MCP_ENABLED:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    if MCP_ENABLED:
-        async with mcp.session_manager.run():
-            yield
-    else:
+    async with AsyncExitStack() as stack:
+        if MCP_ENABLED:
+            await stack.enter_async_context(mcp.session_manager.run())
+        if settings.webhook_enabled:
+            await stack.enter_async_context(webhook_lifespan())
         yield
 
 
@@ -65,7 +71,8 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Маршруты по SPEC: /mcp и OAuth (ниже), /tg/webhook (шаг 8).
+# Маршруты по SPEC: /tg/webhook, OAuth и /mcp (смонтирован в конце)
+app.include_router(webhook_router)
 if MCP_ENABLED:
     app.include_router(oauth_router)
 

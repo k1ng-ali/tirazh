@@ -15,7 +15,7 @@ Telegram, ждёт подтверждения и публикует в кана�
 | 5 | Планировщик | ✅ |
 | 6 | MCP-сервер (без авторизации) | ✅ |
 | 7 | OAuth + Telegram Login + allowlist | ✅ |
-| 8 | Деплой, webhook, коннектор в Claude | — |
+| 8 | Деплой, webhook, коннектор в Claude | ✅ |
 
 ## Запуск локально
 
@@ -115,6 +115,40 @@ npx @modelcontextprotocol/inspector   # Streamable HTTP, URL: http://127.0.0.1:8
 - При `DEV_MODE=true`: `/testdraft [photo|long]` — тестовый черновик в первый
   доступный канал; `/testedit <id> [photo|long|text]` — правка черновика.
 
+## Прод
+
+Сервер dovtalab, адрес `https://tirazh.hashar.app`:
+
+```
+Cloudflare (Full strict) → nginx Dovtalab (deploy/nginx/tirazh.conf, сертификат *.hashar.app)
+                        → tirazh-app:8000 (сеть dovtalab_web) → app (uvicorn, 1 воркер)
+```
+
+- `deploy/docker-compose.prod.yml` — db, migrate, app, worker, backup. Бот работает
+  через webhook `/tg/webhook` внутри app (секрет `WEBHOOK_SECRET` в заголовке
+  `X-Telegram-Bot-Api-Secret-Token`), отдельного процесса бота нет.
+- Логи — JSON (`docker compose ... logs app`), ошибки дублируются в Telegram на
+  `ALERT_CHAT_ID` не чаще раза в минуту.
+- Бэкап — ежедневный `pg_dump` в `backups/`, хранится `BACKUP_KEEP_DAYS` дней
+  (восстановление — в `deploy/backup.sh`).
+- CI (GitHub Actions): ruff, black, pytest с PostgreSQL.
+
+Первый запуск на сервере:
+
+```bash
+git clone https://github.com/k1ng-ali/tirazh.git ~/tirazh && cd ~/tirazh
+cp .env.example .env   # DEV_MODE=false, BOT_TOKEN, BOT_USERNAME, WEBHOOK_SECRET,
+                       # PUBLIC_BASE_URL=https://tirazh.hashar.app, ALLOWED_TELEGRAM_IDS, ALERT_CHAT_ID
+docker compose -f deploy/docker-compose.prod.yml --env-file .env up -d --build
+```
+
+В nginx Dovtalab (`/home/ali/Dovtalab/docker-compose.yml`, сервис nginx) смонтированы
+`deploy/nginx/tirazh.conf` → `/etc/nginx/conf.d/tirazh.conf` и сертификаты Hashar →
+`/etc/nginx/hashar-certs`. В BotFather: `/setdomain` → `tirazh.hashar.app` (виджет входа).
+
+Обновление: `./deploy/update.sh`. Коннектор в Claude: Settings → Connectors →
+Add custom connector → `https://tirazh.hashar.app/mcp`.
+
 ## Разработка
 
 ```bash
@@ -148,11 +182,13 @@ docker run --rm -v "$(pwd):/src" -w /src python:3.12-slim sh -c "pip install -q 
 
 ```
 app/
-├── main.py           # FastAPI: /healthz, доменные ошибки, /mcp и OAuth; позже /tg/webhook
+├── main.py           # FastAPI: /healthz, доменные ошибки, /tg/webhook, /mcp и OAuth
 ├── api/
-│   └── oauth.py      # /oauth/login, /oauth/telegram, /oauth/dev-login
+│   ├── oauth.py      # /oauth/login, /oauth/telegram, /oauth/dev-login
+│   └── telegram_webhook.py # /tg/webhook: проверка секрета, апдейт → диспетчер бота
 ├── core/
 │   ├── config.py     # Settings из .env
+│   ├── logging.py    # JSON-логи в проде, ошибки — сообщением в Telegram (ALERT_CHAT_ID)
 │   ├── database.py   # async engine, сессии, Base с единым именованием ограничений
 │   └── errors.py     # доменные исключения (сервисы не бросают HTTPException)
 ├── enums/            # статусы поста, источники, роли, тарифы, итоги привязки/импорта

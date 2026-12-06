@@ -1,0 +1,16 @@
+# Секреты и локальное — не в образ
+.env
+.env.*
+!.env.example
+.git
+.github
+.venv
+.idea
+.vscode
+**/__pycache__
+*.pyc
+.pytest_cache
+.ruff_cache
+backups
+docs
+tests
