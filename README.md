@@ -144,7 +144,9 @@ docker compose -f deploy/docker-compose.prod.yml --env-file .env up -d --build
 
 В nginx Dovtalab (`/home/ali/Dovtalab/docker-compose.yml`, сервис nginx) смонтированы
 `deploy/nginx/tirazh.conf` → `/etc/nginx/conf.d/tirazh.conf` и сертификаты Hashar →
-`/etc/nginx/hashar-certs`. В BotFather: `/setdomain` → `tirazh.hashar.app` (виджет входа).
+`/etc/nginx/hashar-certs`. Вход — Telegram OpenID Connect: BotFather → @tirazh_ai →
+Login Widget → Client ID/Secret в `.env` (`TELEGRAM_CLIENT_ID`, `TELEGRAM_CLIENT_SECRET`),
+в Redirect URIs — `https://tirazh.hashar.app/oauth/telegram`.
 
 Обновление: `./deploy/update.sh`. Коннектор в Claude: Settings → Connectors →
 Add custom connector → `https://tirazh.hashar.app/mcp`.
@@ -215,6 +217,7 @@ app/
 │   ├── images.py     # скачивание картинки с защитой от SSRF
 │   ├── preview_keyboard.py # кнопки превью, callback data с ревизией
 │   ├── links.py      # ссылка t.me на пост
+│   ├── oidc.py       # вход через Telegram OpenID Connect: ссылка с PKCE, обмен кода, проверка id_token
 │   ├── login_widget.py # проверка подписи Telegram Login Widget
 │   ├── formatting.py # проверка и очистка HTML под Telegram, лимиты 4096/1024
 │   └── texts.py      # тексты бота
