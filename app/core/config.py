@@ -33,6 +33,9 @@ class Settings(BaseSettings):
     ALLOWED_TELEGRAM_IDS: str = ""
     # Таймзона новых пользователей (IANA, например Asia/Dushanbe)
     DEFAULT_TIMEZONE: str = "UTC"
+    # Шаг 6, только DEV_MODE: от имени какого Telegram ID работает /mcp без OAuth.
+    # Пусто — /mcp не подключается
+    MCP_DEV_TELEGRAM_ID: int | None = None
 
     # ─── Лимиты ────────────────────────────────────────────────────────────────
     # Черновиков в час на пользователя — защита от зацикленного ИИ
