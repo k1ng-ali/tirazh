@@ -96,6 +96,10 @@ def _sent(message: Message | bool) -> SentMessage | None:
     return SentMessage(message_id=message.message_id, photo_file_id=file_id)
 
 
+def _member_list_inaccessible(exc: TelegramBadRequest) -> bool:
+    return "member list is inaccessible" in str(exc).lower()
+
+
 def _not_modified(exc: TelegramBadRequest) -> bool:
     return "message is not modified" in str(exc).lower()
 
@@ -144,12 +148,33 @@ class TelegramGateway:
         """
         try:
             member = await self.bot.get_chat_member(chat_id=chat_id, user_id=user_id)
-        except (TelegramBadRequest, TelegramForbiddenError) as exc:
+        except TelegramBadRequest as exc:
+            if _member_list_inaccessible(exc):
+                # Часть каналов не отдаёт участника по одному даже боту-админу,
+                # а список администраторов — отдаёт
+                return await self._rights_from_admin_list(chat_id, user_id)
+            logger.warning("getChatMember failed chat=%s user=%s: %s", chat_id, user_id, exc)
+            return MemberRights.none()
+        except TelegramForbiddenError as exc:
             logger.warning("getChatMember failed chat=%s user=%s: %s", chat_id, user_id, exc)
             return MemberRights.none()
         except TelegramAPIError as exc:
             raise _delivery_error(exc) from exc
         return MemberRights.from_member(member)
+
+    async def _rights_from_admin_list(self, chat_id: int, user_id: int) -> MemberRights:
+        """getChatAdministrators: нет в списке — не админ (для наших проверок этого достаточно)."""
+        try:
+            admins = await self.bot.get_chat_administrators(chat_id=chat_id)
+        except (TelegramBadRequest, TelegramForbiddenError) as exc:
+            logger.warning("getChatAdministrators failed chat=%s: %s", chat_id, exc)
+            return MemberRights.none()
+        except TelegramAPIError as exc:
+            raise _delivery_error(exc) from exc
+        for member in admins:
+            if member.user.id == user_id:
+                return MemberRights.from_member(member)
+        return MemberRights.none()
 
     async def notify(self, telegram_user_id: int, text: str) -> bool:
         """

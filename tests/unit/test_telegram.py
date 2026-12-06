@@ -1,9 +1,12 @@
+import pytest
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.methods import GetChatMember
 from aiogram.types import ChatMemberAdministrator, ChatMemberLeft, ChatMemberOwner, User
 
 from app.bot.keyboards import add_to_channel_keyboard
 from app.enums import ImportOutcomeEnum
 from app.telegram import texts
-from app.telegram.gateway import MemberRights
+from app.telegram.gateway import MemberRights, TelegramGateway
 
 TG_USER = User(id=1, is_bot=False, first_name="A")
 
@@ -76,3 +79,40 @@ def test_add_to_channel_deeplink():
     keyboard = add_to_channel_keyboard("my_bot")
     url = keyboard.inline_keyboard[0][0].url
     assert url == "https://t.me/my_bot?startchannel&admin=post_messages+edit_messages"
+
+
+# ─── getChatMember: «member list is inaccessible» → список администраторов ─────
+
+
+class AdminListBot:
+    """Бот, у которого getChatMember в канале недоступен, а getChatAdministrators — да."""
+
+    def __init__(self, admins, error: str = "Bad Request: member list is inaccessible"):
+        self.admins = admins
+        self.error = error
+
+    async def get_chat_member(self, chat_id, user_id):
+        raise TelegramBadRequest(method=GetChatMember(chat_id=chat_id, user_id=user_id), message=self.error)
+
+    async def get_chat_administrators(self, chat_id):
+        return self.admins
+
+
+@pytest.mark.asyncio
+async def test_member_rights_fall_back_to_admin_list():
+    admin = ChatMemberAdministrator(**ADMIN_KWARGS, can_post_messages=True, can_edit_messages=True)
+    rights = await TelegramGateway(AdminListBot([admin])).get_member_rights(chat_id=-100, user_id=TG_USER.id)
+    assert rights.is_admin and rights.can_post and rights.can_edit
+
+
+@pytest.mark.asyncio
+async def test_member_rights_admin_list_without_user_means_none():
+    owner = ChatMemberOwner(user=User(id=2, is_bot=False, first_name="B"), is_anonymous=False)
+    rights = await TelegramGateway(AdminListBot([owner])).get_member_rights(chat_id=-100, user_id=TG_USER.id)
+    assert rights == MemberRights.none()
+
+
+@pytest.mark.asyncio
+async def test_member_rights_other_bad_request_is_none():
+    bot = AdminListBot([], error="Bad Request: chat not found")
+    assert await TelegramGateway(bot).get_member_rights(chat_id=-100, user_id=1) == MemberRights.none()
