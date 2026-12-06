@@ -13,7 +13,7 @@ Telegram, ждёт подтверждения и публикует в кана�
 | 3 | Доменные сервисы постов и policy-слой | ✅ |
 | 4 | Превью и кнопки подтверждения | ✅ |
 | 5 | Планировщик | ✅ |
-| 6 | MCP-сервер (без авторизации) | — |
+| 6 | MCP-сервер (без авторизации) | ✅ |
 | 7 | OAuth + Telegram Login + allowlist | — |
 | 8 | Деплой, webhook, коннектор в Claude | — |
 
@@ -49,6 +49,25 @@ docker compose logs -f worker     # «Scheduler worker started as @...»
 
 Вне Docker: `.venv/Scripts/python -m app.worker` (с ботом не конфликтует — апдейты
 воркер не получает).
+
+### MCP-сервер
+
+`/mcp` (Streamable HTTP, Python MCP SDK 2.x) — 11 инструментов из SPEC:
+`list_channels`, `get_channel_profile`, `update_channel_profile`, `get_recent_posts`,
+`create_draft`, `update_draft`, `publish_draft`, `schedule_draft`, `list_posts`,
+`cancel_post`, `edit_published_post`. Описания и инструкции сервера написаны для ИИ:
+порядок вызовов, разрешённые теги, лимиты, таймзона. Доменная ошибка возвращается
+инструментом как JSON `{"error", "message", "hint"}`.
+
+До OAuth (шаг 7) `/mcp` подключается **только при `DEV_MODE=true`** и заданном
+`MCP_DEV_TELEGRAM_ID` и работает от имени этого пользователя (он должен нажать
+/start в боте). Слушает только localhost (защита от DNS rebinding).
+
+Проверка через MCP Inspector:
+
+```bash
+npx @modelcontextprotocol/inspector   # Transport: Streamable HTTP, URL: http://127.0.0.1:8030/mcp
+```
 
 **Пароль БД.** Postgres задаёт пароль только при первом создании тома. Если
 поменяли `DB_PASSWORD` в `.env` после этого, обновите его и в БД:
@@ -110,7 +129,7 @@ docker run --rm -v "$(pwd):/src" -w /src python:3.12-slim sh -c "pip install -q 
 
 ```
 app/
-├── main.py           # FastAPI: /healthz, обработчик доменных ошибок; позже /mcp, /oauth, /tg/webhook
+├── main.py           # FastAPI: /healthz, доменные ошибки, /mcp (DEV_MODE); позже /oauth, /tg/webhook
 ├── core/
 │   ├── config.py     # Settings из .env
 │   ├── database.py   # async engine, сессии, Base с единым именованием ограничений
@@ -144,6 +163,9 @@ app/
 │   ├── __main__.py   # python -m app.bot — long polling
 │   ├── dispatcher.py # роутеры + middleware сессии БД
 │   └── handlers/     # start, membership, channel_posts, preview (кнопки), dev (тест-команды), private
+├── mcp_server/
+│   ├── server.py     # MCPServer и 11 инструментов (описания для ИИ)
+│   └── context.py    # сессия БД, адаптер Telegram, текущий пользователь, DomainError → ToolError
 ├── worker/
 │   ├── __main__.py   # python -m app.worker — планировщик
 │   └── scheduler.py  # цикл: забрать подошедшие, опубликовать, раз в минуту — восстановить зависшие

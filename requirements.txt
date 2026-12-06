@@ -5,5 +5,6 @@ asyncpg==0.32.0
 alembic==1.20.1
 pydantic-settings==2.16.4
 aiogram==3.34.0
+mcp==2.3.0
 # Базы таймзон для zoneinfo (на Windows и slim-образах их нет в системе)
 tzdata
