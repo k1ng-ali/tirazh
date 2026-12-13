@@ -14,7 +14,7 @@ from aiogram.types import ChatMemberUpdated
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.enums.welcome import WelcomeOutcomeEnum
-from app.services.welcome_service import WelcomeService
+from app.services.welcome_service import Recipient, WelcomeService
 from app.telegram.gateway import TelegramGateway
 
 logger = logging.getLogger(__name__)
@@ -28,7 +28,9 @@ async def on_subscribed(event: ChatMemberUpdated, db: AsyncSession, tg: Telegram
     if member.is_bot:
         return
     outcome = await WelcomeService(db=db, tg=tg).on_subscribed(
-        telegram_chat_id=event.chat.id, telegram_user_id=member.id
+        telegram_chat_id=event.chat.id,
+        telegram_user_id=member.id,
+        recipient=Recipient(first_name=member.first_name, last_name=member.last_name),
     )
     if outcome != WelcomeOutcomeEnum.skipped:
         logger.info("welcome chat=%s outcome=%s", event.chat.id, outcome.value)

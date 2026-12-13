@@ -436,7 +436,9 @@ async def set_channel_welcome(
         Field(
             description="Welcome text in Rich HTML - the same tags as a rich post (see the format "
             "parameter of create_draft): <h2>, <p>, lists, <details>, <img>/<video> with a https src or "
-            'upload:N, <tg-button type="url" url="...">. Required when creating the welcome.'
+            'upload:N, <tg-button type="url" url="...">. '
+            "Placeholders: {name} - the subscriber's first name, {full_name} - first and last name, "
+            "{channel} - the channel title, e.g. <h2>Hi, {name}!</h2>. Required when creating the welcome."
         ),
     ] = None,
     buttons: Annotated[
@@ -460,7 +462,8 @@ async def set_channel_welcome(
     the bot has the admin permission for welcome messages in the channel: if the result warns
     about it, tell the user to enable it (channel -> Administrators -> the bot). Keep the welcome
     short and friendly: what the channel is about, what to read first, links as buttons.
-    Callback buttons are not supported, only links.
+    Address the subscriber by name with {name} (also works in button labels); the preview shows
+    the user's own name instead. Callback buttons are not supported, only links.
     """
     payload = WelcomeIn(text=text, buttons=buttons, enabled=enabled)
     async with tool_scope(ctx) as scope:

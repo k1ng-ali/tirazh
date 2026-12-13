@@ -7,11 +7,15 @@
   ephemeral-сообщением: его видит только новый подписчик, в ленте канала.
 - Telegram принимает такое сообщение только от бота с правом «приветственные
   сообщения». Ошибку отправки сохраняем и сообщаем автору один раз.
+- Подстановки в тексте и подписях кнопок: {name} — имя подписчика, {full_name} —
+  имя и фамилия, {channel} — название канала. В превью — данные автора.
 """
 
 import logging
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from html import escape
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -61,15 +65,59 @@ def _media_list(welcome: ChannelWelcome) -> list[_Media]:
     ]
 
 
-def render_welcome(welcome: ChannelWelcome) -> RenderedPost:
-    return render_post(welcome.html, _media_list(welcome), PostFormatEnum.rich.value)
+PLACEHOLDERS = ("name", "full_name", "channel")
+_PLACEHOLDER = re.compile(r"\{([a-z_]+)\}")
+# Подпись кнопки в Telegram — до 64 символов, имя может быть длинным
+BUTTON_TEXT_LIMIT = 64
 
 
-def welcome_keyboard(buttons: list[list[dict]]) -> InlineKeyboardMarkup | None:
+@dataclass(frozen=True)
+class Recipient:
+    """Кому приветствие: подписчик (или автор — в превью)."""
+
+    first_name: str
+    last_name: str | None = None
+
+    def values(self, channel_title: str) -> dict[str, str]:
+        full_name = " ".join(part for part in (self.first_name, self.last_name) if part)
+        return {"name": self.first_name, "full_name": full_name, "channel": channel_title}
+
+
+def fill_placeholders(text: str, values: dict[str, str], html: bool) -> str:
+    """{name} и другие известные подстановки → значения; в HTML — экранированные."""
+
+    def value(match: re.Match) -> str:
+        key = match.group(1)
+        if key not in values:
+            return match.group(0)
+        return escape(values[key]) if html else values[key]
+
+    return _PLACEHOLDER.sub(value, text)
+
+
+def unknown_placeholders(texts: list[str]) -> list[str]:
+    found = {key for text in texts for key in _PLACEHOLDER.findall(text)}
+    return sorted(found - set(PLACEHOLDERS))
+
+
+def render_welcome(welcome: ChannelWelcome, values: dict[str, str]) -> RenderedPost:
+    html = fill_placeholders(welcome.html, values, html=True)
+    return render_post(html, _media_list(welcome), PostFormatEnum.rich.value)
+
+
+def welcome_keyboard(buttons: list[list[dict]], values: dict[str, str]) -> InlineKeyboardMarkup | None:
     if not buttons:
         return None
     return InlineKeyboardMarkup(
-        inline_keyboard=[[InlineKeyboardButton(text=b["text"], url=b["url"]) for b in row] for row in buttons]
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=fill_placeholders(b["text"], values, html=False)[:BUTTON_TEXT_LIMIT], url=b["url"]
+                )
+                for b in row
+            ]
+            for row in buttons
+        ]
     )
 
 
@@ -129,6 +177,11 @@ class WelcomeService:
         await self.repo.save(welcome)
         await self.db.commit()
 
+        unknown = unknown_placeholders([welcome.html] + [b["text"] for row in welcome.buttons for b in row])
+        if unknown:
+            names = ", ".join("{" + key + "}" for key in unknown)
+            known = ", ".join("{" + key + "}" for key in PLACEHOLDERS)
+            warnings.append(f"Unknown placeholders {names} are sent as is. Supported: {known}.")
         can_welcome = await self._bot_can_welcome(channel)
         if can_welcome is False and welcome.enabled:
             warnings.append(NO_RIGHT_WARNING)
@@ -137,7 +190,9 @@ class WelcomeService:
 
     # ─── Бот: подписка на канал ───────────────────────────────────────────────
 
-    async def on_subscribed(self, telegram_chat_id: int, telegram_user_id: int) -> WelcomeOutcomeEnum:
+    async def on_subscribed(
+        self, telegram_chat_id: int, telegram_user_id: int, recipient: Recipient
+    ) -> WelcomeOutcomeEnum:
         channel = await self.channel_repo.get_by_telegram_id(telegram_chat_id)
         if channel is None:
             return WelcomeOutcomeEnum.skipped
@@ -145,9 +200,13 @@ class WelcomeService:
         if welcome is None or not welcome.enabled:
             return WelcomeOutcomeEnum.skipped
 
+        values = recipient.values(channel.title)
         try:
             await self.tg.send_ephemeral(
-                telegram_chat_id, telegram_user_id, render_welcome(welcome), welcome_keyboard(welcome.buttons)
+                telegram_chat_id,
+                telegram_user_id,
+                render_welcome(welcome, values),
+                welcome_keyboard(welcome.buttons, values),
             )
         except TransientDeliveryError as exc:
             # Сеть или 429: окно для приветствия короткое, повторять не будем
@@ -200,10 +259,11 @@ class WelcomeService:
     async def _preview(self, welcome: ChannelWelcome, channel: Channel, author: User) -> list[str]:
         """Превью в личку автора: подпись и само приветствие с кнопками."""
         chat_id = author.telegram_user_id
+        values = Recipient(first_name=author.first_name or author.username or "друг").values(channel.title)
         await self.tg.notify(chat_id, texts.welcome_preview(channel.title, welcome.enabled))
         try:
             sent = await self.tg.send_rendered(
-                chat_id, render_welcome(welcome), welcome_keyboard(welcome.buttons)
+                chat_id, render_welcome(welcome, values), welcome_keyboard(welcome.buttons, values)
             )
         except RejectedError as exc:
             return [f"Telegram rejected the welcome preview: {exc}. Fix it with set_channel_welcome."]
