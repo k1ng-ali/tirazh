@@ -16,7 +16,7 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
 from app.core.config import settings
-from app.enums.post_format import PostFormatEnum
+from app.enums.post_format import FormatPreferenceEnum, PostFormatEnum
 from app.mcp_server import context
 from app.mcp_server.context import mcp_lifespan, tool_scope
 from app.repositories.user_repo import UserRepository
@@ -31,45 +31,19 @@ from app.services.oauth_service import OAuthProvider
 INSTRUCTIONS = """\
 Tirazh publishes posts to the user's Telegram channels.
 
-Typical flow:
-1. list_channels — pick the channel (ask the user if there are several and they didn't say which).
-2. get_channel_profile and get_recent_posts — match the channel's style and avoid repeating topics.
-3. create_draft — the user immediately gets an exact preview in the Telegram bot with buttons.
-4. update_draft for edits — the same preview updates in place.
-5. publish_draft or schedule_draft — or the user presses a button under the preview.
-   If the user requires approval, the post waits for one tap in Telegram; tell the user so.
+Flow: list_channels -> get_channel_profile + get_recent_posts (style, preferred_format, recent
+topics) -> create_draft (the user gets an exact preview in the Telegram bot) -> update_draft for
+edits -> publish_draft / schedule_draft, or the user presses a button under the preview. If the
+user requires approval, the post waits for one tap in Telegram: tell the user so.
 
-Post text is Telegram HTML: <b>, <i>, <u>, <s>, <a href="...">, <code>, <pre>, <blockquote>,
-<tg-spoiler>. Use plain newlines, not <p> or <br>. Limit: 4096 characters of visible text.
+Two formats - choose on every post (rules in create_draft, tags in its format parameter):
+- text: a regular post, Telegram HTML, up to 4096 characters, one photo or video.
+- rich: a rich message - headings, lists, tables, collapsible blocks, up to 50 photos/videos,
+  up to 32768 characters. Prefer it for structured or long posts.
 
-A post can have one photo or video (the media field):
-- {"type": "photo", "url": ...} — JPG/PNG/WebP up to 10 MB. Text up to 1024 characters is the
-  photo caption; longer text is sent as text with a large image preview on top.
-- {"type": "video", "url": ...} — MP4 up to 50 MB. The text is the caption: at most 1024 characters.
-- {"upload_id": N} — a photo or video the user sent to the bot in Telegram (any size). When the
-  user says they sent a file to the bot, or mentions "медиа #N", call list_uploads. The text limit
-  is 1024 characters for both photos and videos.
-
-Rich posts (format="rich", Telegram rich messages): headings, lists, tables, collapsible blocks and
-up to 50 photos/videos in one post, up to 32768 characters. Use them for long reads, guides,
-checklists, comparisons — or when the user asks. Old Telegram apps may not show rich posts, so
-keep format="text" for short everyday posts unless the user wants rich. Recent posts with
-format="rich" show the channel already uses them.
-Rich HTML: <h1>-<h6>, <p> for every paragraph (plain newlines are not paragraphs), <b>, <i>, <u>,
-<s>, <code>, <mark>, <sub>, <sup>, <tg-spoiler>, <a href>, <ul>/<ol>/<li> (<li><input
-type="checkbox" checked> for checklists), <blockquote> (<blockquote expandable>, <cite>),
-<aside> (pull quote), <pre><code class="language-python">, <hr/>, <table bordered striped> with
-<tr>/<th>/<td> and <caption>, <details><summary>Title</summary>...</details>, <footer>.
-Media is placed in the HTML, not in the media parameter: <img src="..."/>, <video
-src="..."></video>, with a caption: <figure><img src="..."/><figcaption>Caption</figcaption></figure>,
-several in a grid: <tg-collage><img src="..."/><img src="..."/></tg-collage>. src is a direct
-https link (photo up to 5 MB, video up to 20 MB — Telegram downloads it) or upload:N for a file the
-user sent to the bot. Buttons: <tg-button type="url" url="https://...">Text</tg-button> (only url).
-
-Times are ISO 8601 with an offset. list_channels returns the user's timezone and current time —
-use them to turn "tomorrow at 9" into an exact timestamp.
-
-Errors come back as JSON {"error", "message", "hint"}: follow the hint.
+Times are ISO 8601 with an offset; list_channels returns the user's timezone and current time.
+Errors are JSON {"error", "message", "hint"}: follow the hint. Read the warnings of every
+create_draft/update_draft result: they include format hints.
 """
 
 # Провайдер берёт сессию через context.session_factory — тесты подменяют её
@@ -108,17 +82,39 @@ DESTRUCTIVE = ToolAnnotations(read_only_hint=False, destructive_hint=True, open_
 
 ChannelId = Annotated[int, Field(description="Channel id from list_channels.")]
 PostId = Annotated[int, Field(description="Post id from create_draft or list_posts.")]
+TEXT_HTML_HELP = (
+    "Telegram HTML (format=text): <b>, <i>, <u>, <s>, <a href>, <code>, <pre>, <blockquote>, "
+    "<blockquote expandable>, <tg-spoiler>. Plain newlines, no <p>/<br>/<h1>/<li>. Up to 4096 "
+    "characters; with a photo or video the text is a caption: up to 1024 (a photo by url may have "
+    "longer text - it is then shown as a large preview above the text)."
+)
+RICH_HTML_HELP = (
+    "Rich HTML (format=rich): <h1>-<h6>; <p> for every paragraph (plain newlines are not "
+    "paragraphs); <b>, <i>, <u>, <s>, <code>, <mark>, <sub>, <sup>, <tg-spoiler>, <a href>; "
+    '<ul>/<ol>/<li>, checklists <li><input type="checkbox" checked>; <blockquote> '
+    '(<blockquote expandable>, <cite>); <aside> pull quote; <pre><code class="language-python">; '
+    "<hr/>; <table bordered striped> with <caption>, <tr>, <th>, <td>; "
+    "<details><summary>Title</summary>...</details> collapsible block; <footer>. "
+    'Media goes into the HTML (not the media parameter): <img src="..."/>, '
+    '<video src="..."></video>; with a caption <figure><img src="..."/><figcaption>...</figcaption>'
+    '</figure>; a grid <tg-collage><img src="..."/><img src="..."/></tg-collage>. src is a direct '
+    "https link (photo up to 5 MB, video up to 20 MB) or upload:N (a file the user sent to the bot, "
+    'see list_uploads). Up to 50 media. Button: <tg-button type="url" url="https://...">Text'
+    "</tg-button>. Up to 32768 characters. "
+    "Example: <h2>3 ways to speed up Postgres</h2><p>Short intro.</p><ol><li><b>Indexes</b> - ...</li>"
+    "<li><b>VACUUM</b> - ...</li></ol><details><summary>Benchmarks</summary><table bordered>"
+    "<tr><th>Query</th><th>Before</th><th>After</th></tr><tr><td>A</td><td>120 ms</td><td>8 ms</td>"
+    "</tr></table></details><p>#postgres</p>"
+)
 PostText = Annotated[
     str,
     Field(
-        description="Post text: Telegram HTML for format=text, Rich HTML for format=rich "
-        "(see server instructions for allowed tags and limits)."
+        description="Post text in the post's format: Telegram HTML for format=text, Rich HTML for "
+        "format=rich (tags are listed in the format parameter)."
     ),
 ]
-PostFormat = Annotated[
-    PostFormatEnum,
-    Field(description='"text" — a regular post (default); "rich" — a rich message, see server instructions.'),
-]
+FORMAT_HELP = '"text" - a regular post; "rich" - a rich message. ' + TEXT_HTML_HELP + " " + RICH_HTML_HELP
+PostFormat = Annotated[PostFormatEnum, Field(description=FORMAT_HELP)]
 PUBLISH_AT_HELP = "ISO 8601 with offset, e.g. 2026-12-05T09:00:00+05:00. Must be in the future."
 PublishAt = Annotated[datetime | None, Field(description=PUBLISH_AT_HELP)]
 Media = Annotated[
@@ -164,7 +160,8 @@ async def list_channels(ctx: Context) -> ChannelsOut:
 
 @mcp.tool(annotations=READ_ONLY)
 async def get_channel_profile(channel_id: ChannelId, ctx: Context) -> ChannelProfileWithClockOut:
-    """Get the channel's style guide: language, tone, rubrics, hashtags, rules and example posts.
+    """Get the channel's style guide: language, tone, rubrics, hashtags, rules, example posts and
+    preferred_format (text / rich / auto - which post format to use, see create_draft).
 
     Use it before writing a post. Empty fields mean the user hasn't described the style yet —
     then rely on get_recent_posts, and offer to save what you learn with update_channel_profile.
@@ -186,10 +183,18 @@ async def update_channel_profile(
     hashtags: Annotated[list[str] | None, Field(description="Hashtags the channel uses.")] = None,
     rules: Annotated[str | None, Field(description="Do's and don'ts, free text.")] = None,
     examples: Annotated[list[str] | None, Field(description="Example posts that show the style.")] = None,
+    preferred_format: Annotated[
+        FormatPreferenceEnum | None,
+        Field(
+            description='Post format for this channel: "auto" - choose per post by its content '
+            '(default), "text" - always regular posts, "rich" - always rich messages.'
+        ),
+    ] = None,
 ) -> ChannelProfileOut:
     """Save or change the channel's style guide. Only the fields you pass are changed.
 
-    Save only what the user confirmed — this guide is used for every future post.
+    Save only what the user confirmed — this guide is used for every future post. When the user
+    says the channel should always (or never) use rich posts, save it as preferred_format.
     """
     values = {
         name: value
@@ -200,6 +205,7 @@ async def update_channel_profile(
             "hashtags": hashtags,
             "rules": rules,
             "examples": examples,
+            "preferred_format": preferred_format,
         }.items()
         if value is not None
     }
@@ -238,8 +244,19 @@ async def create_draft(
 ) -> PostWithWarningsOut:
     """Create a draft and send its exact preview to the user in the Telegram bot.
 
+    Choose the format first:
+    - The user named a format, or the channel profile has preferred_format text/rich -> use it.
+    - Otherwise use format="rich" when the post has any of: sections or headings, a list of 3+
+      items, steps or a checklist, a comparison or table, more than one photo/video, a long
+      text (over ~1000 characters), or details worth hiding in a collapsible block. Guides,
+      digests, reviews, release notes, long reads -> rich.
+    - Use format="text" for short everyday posts: news, an announcement, a thought, one photo
+      with a caption.
+    Rich is supported by current Telegram apps; very old apps may not show it.
+
     Nothing is published yet. publish_at only proposes a time: the preview offers a button to
-    confirm it. Read the returned warnings — the service may have removed unsupported tags, and
+    confirm it. Read the returned warnings — they may suggest the other format, the service may
+    have removed unsupported tags, and
     "Telegram rejected the preview" means the post must be fixed with update_draft.
     For format="rich" put media into the HTML; the media parameter is for text posts only.
     """
@@ -259,7 +276,10 @@ async def update_draft(
     ] = None,
     format: Annotated[
         PostFormatEnum | None,
-        Field(description="Switch between text and rich. Needs text in the new format."),
+        Field(
+            description="Switch between text and rich (see the format parameter of create_draft "
+            "for tags). Needs the whole text in the new format."
+        ),
     ] = None,
     media: Annotated[
         list[MediaIn] | None,
