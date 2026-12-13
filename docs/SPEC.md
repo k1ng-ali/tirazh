@@ -121,7 +121,7 @@ Telegram-канала. Автор присылает сырую мысль те�
 
 ## MCP-инструменты MVP
 
-Двенадцать инструментов (**[1.2]** `list_uploads`) покрывают весь сценарий. Каждый проверяет права
+Четырнадцать инструментов (**[1.2]** `list_uploads`, **[1.4]** приветствие) покрывают весь сценарий. Каждый проверяет права
 пользователя на канал и возвращает понятную ИИ ошибку: что не так и что сделать.
 
 | Инструмент | Что делает | Вход | Выход |
@@ -138,6 +138,8 @@ Telegram-канала. Автор присылает сырую мысль те�
 | `cancel_post` | Отменить черновик или запланированный пост | `post_id` | статус |
 | `edit_published_post` | Исправить опубликованный пост | `post_id`, `text` | статус |
 | **[1.2]** `list_uploads` | Медиа, которые автор прислал боту | `limit` | id, тип, длительность, размер |
+| **[1.4]** `get_channel_welcome` | Приветствие новым подписчикам | `channel_id` | текст, кнопки, вкл/выкл, `sent_count`, последняя ошибка, право бота |
+| **[1.4]** `set_channel_welcome` | Создать или изменить приветствие и прислать превью | `channel_id`, `text?` (Rich HTML), `buttons?`, `enabled?` | приветствие, предупреждения |
 
 Описания инструментов пишутся для ИИ: когда вызывать, какие ограничения есть у
 Telegram (4096 символов на текст, 1024 на подпись к фото), какие HTML-теги
@@ -206,9 +208,30 @@ Telegram (4096 символов на текст, 1024 на подпись к ф�
 - Rich-посты канала (`channel_post` с `rich_message`) сохраняются как Rich HTML
   (медиа — пометками `[photo]` / `[video]`), чтобы ИИ видел их стиль.
 
+### [1.4] Приветствие новым подписчикам
+
+- У канала может быть приветствие: бот отправляет его новому подписчику сразу
+  после подписки как ephemeral-сообщение (Bot API 10.2+). Его видит только этот
+  подписчик, в ленте канала, от имени канала, с пометкой «Only visible to you».
+- Проверено вживую: в канале Telegram принимает ephemeral-сообщение только от
+  бота с правом администратора «приветственные сообщения»
+  (`can_send_welcome_messages`, иначе `BOT_NOT_ADMIN`) и только сразу после
+  подписки (в другое время — `EPHEMERAL_MESSAGE_NOT_ALLOWED`).
+- Формат — rich: Rich HTML как у rich-поста (включая `<tg-button type="url">` и
+  медиа в HTML) плюс url-кнопки под сообщением (до 8 рядов по 1–4 кнопки).
+  Callback-кнопки пока не поддерживаются.
+- Подписку бот узнаёт из `chat_member` (не участник → участник); этот апдейт
+  приходит только ботам-администраторам и только если он в `allowed_updates`.
+- `set_channel_welcome` доступен тем, кто может публиковать в канал; после
+  сохранения автор получает превью в личку. Нет права у бота — ИИ получает
+  предупреждение.
+- Ошибка отправки сохраняется в `last_error`; автору бот пишет о ней один раз,
+  после успешной отправки — снова. Временные ошибки (сеть, 429) не повторяются:
+  окно для приветствия короткое. Доставка подписчику Telegram не гарантирует.
+
 ## Модель данных
 
-Восемь таблиц домена (**[1.2]** `post_media`, `media_uploads`) и таблицы OAuth в MVP, ещё до трёх добавятся на этапе
+Девять таблиц домена (**[1.2]** `post_media`, `media_uploads`, **[1.4]** `channel_welcomes`) и таблицы OAuth в MVP, ещё до трёх добавятся на этапе
 монетизации. Все времена в UTC.
 
 | Таблица | Ключевые поля | Зачем |
@@ -219,6 +242,7 @@ Telegram (4096 символов на текст, 1024 на подпись к ф�
 | `channel_profiles` | channel_id, language, tone, rubrics (JSON), hashtags (JSON), rules (текст), examples (JSON) | Стайлгайд для ИИ |
 | `posts` | id, channel_id, author_user_id, status, text, parse_mode, **[1.3]** format, publish_at, published_at, telegram_message_id, preview_message_id, **[1.1]** revision, approved_revision, approved_at, approved_by_user_id, source (`service` / `channel` / `import`), error, attempts, created_at, updated_at | Черновики, очередь, опубликованные и сохранённые из канала посты |
 | **[1.2]** `post_media` | id, post_id, position, kind (`photo` / `video`), url, upload_id, file_id | Медиа поста; заменило `posts.image_url` и `image_file_id` |
+| **[1.4]** `channel_welcomes` | channel_id (уникальный), author_user_id, html, media (JSON), buttons (JSON), enabled, sent_count, last_error, error_notified_at | Приветствие новым подписчикам канала |
 | **[1.2]** `media_uploads` | id, user_id, kind, file_id, file_unique_id, width, height, duration, file_size, mime_type, created_at | Фото и видео, присланные автором боту |
 | `post_events` | id, post_id, user_id, type, payload (JSON), created_at | Журнал: кто, что и когда сделал |
 | `oauth_*` | клиенты, коды, access/refresh-токены (хранятся хэши) | Авторизация MCP-клиентов. **[1.1]** Создаются миграцией на шаге 7, когда будет выбран OAuth-провайдер MCP SDK |
@@ -435,3 +459,12 @@ MVP готов, когда все пункты ниже выполняются �
 2. Медиа rich-поста — внутри HTML (`<img>`, `<video>`, `src` — URL или
    `upload:N`), хранятся в `post_media` по порядку.
 3. Rich-посты канала сохраняются как Rich HTML для `get_recent_posts`.
+
+## Изменения в версии 1.4
+
+1. Приветствие новым подписчикам: таблица `channel_welcomes`, инструменты
+   `get_channel_welcome` / `set_channel_welcome`, хендлер `chat_member`.
+2. Ephemeral rich-сообщение от имени канала, видно только подписчику; нужно право
+   бота «приветственные сообщения».
+3. Профиль канала: `preferred_format` (`auto` / `text` / `rich`); подсказки ИИ о
+   формате в warnings `create_draft` / `update_draft`.
