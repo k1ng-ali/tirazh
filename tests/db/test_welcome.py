@@ -8,7 +8,7 @@ import pytest_asyncio
 from app.core.errors import InvalidInputError, PermissionDeniedError
 from app.enums.welcome import WelcomeOutcomeEnum
 from app.schemas.welcome import WelcomeButton, WelcomeIn
-from app.services.welcome_service import WelcomeService
+from app.services.welcome_service import Recipient, WelcomeService
 from app.telegram.gateway import MemberRights, RejectedError, TransientDeliveryError
 from tests.db.test_media import upload
 from tests.db.test_post_service import BOT_ID, CHAT_ID, OTHER_TG, OWNER_TG, link, setup_env  # noqa: F401
@@ -17,6 +17,7 @@ from tests.db.test_preview import PreviewTelegram
 pytestmark = [pytest.mark.db, pytest.mark.asyncio]
 
 SUBSCRIBER_TG = 7007
+ALI = Recipient(first_name="Ali", last_name="K")
 WELCOMER = MemberRights(status="administrator", is_admin=True, can_post=True, can_edit=True, can_welcome=True)
 
 
@@ -106,19 +107,19 @@ async def test_media_from_upload_and_file_ids_remembered(db, owner, tg):
 
 async def test_on_subscribed_sends_ephemeral(owner, tg):
     user, channel, service = owner
-    assert await service.on_subscribed(CHAT_ID, SUBSCRIBER_TG) == WelcomeOutcomeEnum.skipped
+    assert await service.on_subscribed(CHAT_ID, SUBSCRIBER_TG, ALI) == WelcomeOutcomeEnum.skipped
 
     await service.set(user.id, channel.id, WelcomeIn(text="<p>Hi</p>", buttons=[[button()]]))
-    assert await service.on_subscribed(CHAT_ID, SUBSCRIBER_TG) == WelcomeOutcomeEnum.sent
+    assert await service.on_subscribed(CHAT_ID, SUBSCRIBER_TG, ALI) == WelcomeOutcomeEnum.sent
     chat_id, receiver, rendered, markup = tg.send_ephemeral.await_args.args
     assert (chat_id, receiver) == (CHAT_ID, SUBSCRIBER_TG)
     assert rendered.html == "<p>Hi</p>" and markup.inline_keyboard[0][0].text == "Rules"
     assert (await service.get(user.id, channel.id)).sent_count == 1
 
     await service.set(user.id, channel.id, WelcomeIn(enabled=False))
-    assert await service.on_subscribed(CHAT_ID, SUBSCRIBER_TG) == WelcomeOutcomeEnum.skipped
+    assert await service.on_subscribed(CHAT_ID, SUBSCRIBER_TG, ALI) == WelcomeOutcomeEnum.skipped
     # Чужой канал
-    assert await service.on_subscribed(-100999, SUBSCRIBER_TG) == WelcomeOutcomeEnum.skipped
+    assert await service.on_subscribed(-100999, SUBSCRIBER_TG, ALI) == WelcomeOutcomeEnum.skipped
 
 
 async def test_failure_notifies_author_once(owner, tg):
@@ -127,18 +128,18 @@ async def test_failure_notifies_author_once(owner, tg):
     tg.notify.reset_mock()
     tg.send_ephemeral.side_effect = RejectedError("Bad Request: BOT_NOT_ADMIN")
 
-    assert await service.on_subscribed(CHAT_ID, SUBSCRIBER_TG) == WelcomeOutcomeEnum.failed
-    assert await service.on_subscribed(CHAT_ID, SUBSCRIBER_TG + 1) == WelcomeOutcomeEnum.failed
+    assert await service.on_subscribed(CHAT_ID, SUBSCRIBER_TG, ALI) == WelcomeOutcomeEnum.failed
+    assert await service.on_subscribed(CHAT_ID, SUBSCRIBER_TG + 1, ALI) == WelcomeOutcomeEnum.failed
     tg.notify.assert_awaited_once()
     assert "Приветственные сообщения" in tg.notify.await_args.args[1]
     assert "BOT_NOT_ADMIN" in (await service.get(user.id, channel.id)).last_error
 
     # Заработало — ошибка сброшена, следующая снова придёт автору
     tg.send_ephemeral.side_effect = None
-    assert await service.on_subscribed(CHAT_ID, SUBSCRIBER_TG) == WelcomeOutcomeEnum.sent
+    assert await service.on_subscribed(CHAT_ID, SUBSCRIBER_TG, ALI) == WelcomeOutcomeEnum.sent
     assert (await service.get(user.id, channel.id)).last_error is None
     tg.send_ephemeral.side_effect = RejectedError("Bad Request: something else")
-    await service.on_subscribed(CHAT_ID, SUBSCRIBER_TG)
+    await service.on_subscribed(CHAT_ID, SUBSCRIBER_TG, ALI)
     assert tg.notify.await_count == 2
 
 
@@ -147,6 +148,33 @@ async def test_transient_failure_is_not_recorded(owner, tg):
     await service.set(user.id, channel.id, WelcomeIn(text="<p>Hi</p>"))
     tg.notify.reset_mock()
     tg.send_ephemeral.side_effect = TransientDeliveryError("timeout")
-    assert await service.on_subscribed(CHAT_ID, SUBSCRIBER_TG) == WelcomeOutcomeEnum.failed
+    assert await service.on_subscribed(CHAT_ID, SUBSCRIBER_TG, ALI) == WelcomeOutcomeEnum.failed
     tg.notify.assert_not_awaited()
     assert (await service.get(user.id, channel.id)).last_error is None
+
+
+async def test_placeholders_filled_and_escaped(owner, tg):
+    user, channel, service = owner
+    result = await service.set(
+        user.id,
+        channel.id,
+        WelcomeIn(
+            text="<h2>Привет, {name}!</h2><p>{full_name}, добро пожаловать в {channel}. {age}</p>",
+            buttons=[[button(text="Для {name}")]],
+        ),
+    )
+    assert any("{age}" in warning for warning in result.warnings)
+    # В базе — шаблон, не имя
+    assert "{name}" in result.welcome.text
+
+    evil = Recipient(first_name="<b>Eve</b>", last_name=None)
+    assert await service.on_subscribed(CHAT_ID, SUBSCRIBER_TG, evil) == WelcomeOutcomeEnum.sent
+    _, _, rendered, markup = tg.send_ephemeral.await_args.args
+    assert "<h2>Привет, &lt;b&gt;Eve&lt;/b&gt;!</h2>" in rendered.html
+    assert "&lt;b&gt;Eve&lt;/b&gt;, добро пожаловать в Channel" in rendered.html
+    assert "{age}" in rendered.html
+    assert markup.inline_keyboard[0][0].text == "Для <b>Eve</b>"
+
+    # Превью — с именем автора
+    preview = tg.send_rendered.await_args.args[1]
+    assert "{name}" not in preview.html
