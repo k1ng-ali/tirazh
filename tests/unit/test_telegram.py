@@ -1,12 +1,20 @@
 import pytest
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.methods import GetChatMember
-from aiogram.types import ChatMemberAdministrator, ChatMemberLeft, ChatMemberOwner, User
+from aiogram.types import (
+    ChatMemberAdministrator,
+    ChatMemberLeft,
+    ChatMemberOwner,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    User,
+)
 
 from app.bot.keyboards import add_to_channel_keyboard
 from app.enums import ImportOutcomeEnum
 from app.telegram import texts
-from app.telegram.gateway import MemberRights, TelegramGateway
+from app.telegram.gateway import MemberRights, RejectedError, TelegramGateway
+from app.telegram.renderer import render_post
 
 TG_USER = User(id=1, is_bot=False, first_name="A")
 
@@ -30,7 +38,9 @@ ADMIN_KWARGS = dict(
 
 def test_member_rights_owner_has_everything():
     rights = MemberRights.from_member(ChatMemberOwner(user=TG_USER, is_anonymous=False))
-    assert rights == MemberRights(status="creator", is_admin=True, can_post=True, can_edit=True)
+    assert rights == MemberRights(
+        status="creator", is_admin=True, can_post=True, can_edit=True, can_welcome=True
+    )
 
 
 def test_member_rights_admin_reads_flags():
@@ -116,3 +126,43 @@ async def test_member_rights_admin_list_without_user_means_none():
 async def test_member_rights_other_bad_request_is_none():
     bot = AdminListBot([], error="Bad Request: chat not found")
     assert await TelegramGateway(bot).get_member_rights(chat_id=-100, user_id=1) == MemberRights.none()
+
+
+def test_member_rights_admin_welcome_flag():
+    kwargs = {**ADMIN_KWARGS, "can_send_welcome_messages": True}
+    assert MemberRights.from_member(ChatMemberAdministrator(**kwargs)).can_welcome
+    assert not MemberRights.from_member(ChatMemberAdministrator(**ADMIN_KWARGS)).can_welcome
+
+
+class RichBot:
+    """Бот, который запоминает send_rich_message или отвечает ошибкой."""
+
+    def __init__(self, error: str | None = None):
+        self.error = error
+        self.calls = []
+
+    async def send_rich_message(self, **kwargs):
+        self.calls.append(kwargs)
+        if self.error:
+            raise TelegramBadRequest(method=GetChatMember(chat_id=1, user_id=1), message=self.error)
+
+
+@pytest.mark.asyncio
+async def test_send_ephemeral_passes_receiver_and_markup():
+    bot = RichBot()
+    rendered = render_post("<p>Hi</p>", (), "rich")
+    markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="A", url="https://t.me/a")]])
+    await TelegramGateway(bot).send_ephemeral(-100, 7, rendered, markup)
+    [call] = bot.calls
+    assert call["chat_id"] == -100 and call["reply_markup"] is markup
+    assert call["ephemeral_message_parameters"].receiver_user_id == 7
+    assert call["rich_message"].html == "<p>Hi</p>"
+
+
+@pytest.mark.asyncio
+async def test_send_ephemeral_rejected():
+    rendered = render_post("<p>Hi</p>", (), "rich")
+    with pytest.raises(RejectedError, match="BOT_NOT_ADMIN"):
+        await TelegramGateway(RichBot("Bad Request: BOT_NOT_ADMIN")).send_ephemeral(-100, 7, rendered)
+    with pytest.raises(ValueError):
+        await TelegramGateway(RichBot()).send_ephemeral(-100, 7, render_post("Hi"))

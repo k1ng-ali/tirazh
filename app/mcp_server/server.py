@@ -1,5 +1,6 @@
 """
-MCP-сервер Tirazh: 12 инструментов из SPEC («MCP-инструменты MVP», 1.2 — list_uploads).
+MCP-сервер Tirazh: инструменты из SPEC («MCP-инструменты MVP», 1.2 — list_uploads,
+1.4 — приветствие подписчикам).
 
 Описания инструментов читает ИИ — от них зависит, правильно ли он пользуется
 сервисом. Поэтому они по-английски, с ограничениями Telegram и порядком вызовов.
@@ -23,10 +24,12 @@ from app.repositories.user_repo import UserRepository
 from app.schemas.channel import ChannelProfileIn, ChannelProfileOut, ChannelProfileWithClockOut, ChannelsOut
 from app.schemas.media import MediaIn, UploadOut
 from app.schemas.post import DraftCreateIn, DraftUpdateIn, PostOut, PostWithWarningsOut, RecentPostOut
+from app.schemas.welcome import MAX_BUTTON_ROWS, ButtonRow, WelcomeIn, WelcomeOut, WelcomeWithWarningsOut
 from app.services.channel_service import ChannelService
 from app.services.factory import build_post_service
 from app.services.media_upload_service import MediaUploadService
 from app.services.oauth_service import OAuthProvider
+from app.services.welcome_service import WelcomeService
 
 INSTRUCTIONS = """\
 Tirazh publishes posts to the user's Telegram channels.
@@ -40,6 +43,8 @@ Two formats - choose on every post (rules in create_draft, tags in its format pa
 - text: a regular post, Telegram HTML, up to 4096 characters, one photo or video.
 - rich: a rich message - headings, lists, tables, collapsible blocks, up to 50 photos/videos,
   up to 32768 characters. Prefer it for structured or long posts.
+
+A channel can also have a welcome message for new subscribers: set_channel_welcome.
 
 Times are ISO 8601 with an offset; list_channels returns the user's timezone and current time.
 Errors are JSON {"error", "message", "hint"}: follow the hint. Read the warnings of every
@@ -408,3 +413,55 @@ async def list_uploads(
     async with tool_scope(ctx) as scope:
         uploads = await MediaUploadService(db=scope.db).list_for_user(scope.user_id, limit)
         return UploadsOut(uploads=uploads)
+
+
+# ─── Приветствие подписчикам (SPEC 1.4) ───────────────────────────────────────
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_channel_welcome(channel_id: ChannelId, ctx: Context) -> WelcomeOut:
+    """The channel's welcome message for new subscribers: text, buttons, on/off, how many were sent,
+    the last delivery error, and whether the bot has the permission to send it.
+    """
+    async with tool_scope(ctx) as scope:
+        return await WelcomeService(db=scope.db, tg=scope.tg).get(scope.user_id, channel_id)
+
+
+@mcp.tool(annotations=WRITES)
+async def set_channel_welcome(
+    channel_id: ChannelId,
+    ctx: Context,
+    text: Annotated[
+        str | None,
+        Field(
+            description="Welcome text in Rich HTML - the same tags as a rich post (see the format "
+            "parameter of create_draft): <h2>, <p>, lists, <details>, <img>/<video> with a https src or "
+            'upload:N, <tg-button type="url" url="...">. Required when creating the welcome.'
+        ),
+    ] = None,
+    buttons: Annotated[
+        list[ButtonRow] | None,
+        Field(
+            max_length=MAX_BUTTON_ROWS,
+            description='Url buttons under the message, as rows: [[{"text": "Rules", "url": '
+            '"https://..."}], [{"text": "Chat", "url": "https://t.me/..."}]]. Up to 8 rows, 1-4 buttons '
+            "per row. [] removes all buttons.",
+        ),
+    ] = None,
+    enabled: Annotated[
+        bool | None, Field(description="Turn the welcome on or off. A new welcome is on.")
+    ] = None,
+) -> WelcomeWithWarningsOut:
+    """Create or change the welcome message that new subscribers of the channel get right after
+    they subscribe. Only that subscriber sees it ("Only visible to you"), in the channel feed,
+    sent as the channel. Pass only what changes.
+
+    The user immediately gets a preview in the Telegram bot. Telegram delivers the welcome only if
+    the bot has the admin permission for welcome messages in the channel: if the result warns
+    about it, tell the user to enable it (channel -> Administrators -> the bot). Keep the welcome
+    short and friendly: what the channel is about, what to read first, links as buttons.
+    Callback buttons are not supported, only links.
+    """
+    payload = WelcomeIn(text=text, buttons=buttons, enabled=enabled)
+    async with tool_scope(ctx) as scope:
+        return await WelcomeService(db=scope.db, tg=scope.tg).set(scope.user_id, channel_id, payload)

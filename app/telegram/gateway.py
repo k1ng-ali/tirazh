@@ -22,6 +22,7 @@ from aiogram.types import (
     BufferedInputFile,
     ChatMemberAdministrator,
     ChatMemberOwner,
+    EphemeralMessageParameters,
     InlineKeyboardMarkup,
     InputMediaPhoto,
     InputMediaVideo,
@@ -164,17 +165,20 @@ class MemberRights:
     is_admin: bool
     can_post: bool
     can_edit: bool
+    # Право «приветственные сообщения»: без него ephemeral-приветствие не отправить (SPEC 1.4)
+    can_welcome: bool = False
 
     @classmethod
     def from_member(cls, member) -> "MemberRights":
         if isinstance(member, ChatMemberOwner):
-            return cls(status=member.status, is_admin=True, can_post=True, can_edit=True)
+            return cls(status=member.status, is_admin=True, can_post=True, can_edit=True, can_welcome=True)
         if isinstance(member, ChatMemberAdministrator):
             return cls(
                 status=member.status,
                 is_admin=True,
                 can_post=bool(member.can_post_messages),
                 can_edit=bool(member.can_edit_messages),
+                can_welcome=bool(member.can_send_welcome_messages),
             )
         return cls(status=member.status, is_admin=False, can_post=False, can_edit=False)
 
@@ -289,6 +293,32 @@ class TelegramGateway:
         except TelegramAPIError as exc:
             raise _delivery_error(exc) from exc
         return _sent(message)
+
+    async def send_ephemeral(
+        self,
+        chat_id: int,
+        receiver_user_id: int,
+        rendered: RenderedPost,
+        reply_markup: InlineKeyboardMarkup | None = None,
+    ) -> None:
+        """
+        Rich-сообщение в канал, которое видит только receiver_user_id (приветствие, SPEC 1.4).
+
+        В канале Telegram принимает его только сразу после подписки и только от
+        бота с правом «приветственные сообщения». Ошибки — как у send_rendered;
+        доставка подписчику не гарантирована, даже если Telegram ответил ok.
+        """
+        if rendered.mode != RenderModeEnum.rich:
+            raise ValueError("Ephemeral messages are sent as rich messages only")
+        try:
+            await self.bot.send_rich_message(
+                chat_id=chat_id,
+                rich_message=_rich_message(rendered),
+                reply_markup=reply_markup,
+                ephemeral_message_parameters=EphemeralMessageParameters(receiver_user_id=receiver_user_id),
+            )
+        except TelegramAPIError as exc:
+            raise _delivery_error(exc) from exc
 
     async def edit_rendered(
         self,

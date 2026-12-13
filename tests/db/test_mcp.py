@@ -32,6 +32,8 @@ TOOLS = {
     "cancel_post",
     "edit_published_post",
     "list_uploads",
+    "get_channel_welcome",
+    "set_channel_welcome",
 }
 
 
@@ -257,3 +259,29 @@ async def test_rich_draft_via_mcp(owner):
             mcp_client, "update_draft", post_id=created["post"]["id"], format="text", text="<b>Plain</b>"
         )
         assert switched["post"]["format"] == "text" and switched["post"]["revision"] == 2
+
+
+async def test_welcome_via_mcp(owner, tg):
+    _, channel = owner
+    async with Client(mcp) as mcp_client:
+        empty = await call(mcp_client, "get_channel_welcome", channel_id=channel.id)
+        assert empty["configured"] is False
+
+        saved = await call(
+            mcp_client,
+            "set_channel_welcome",
+            channel_id=channel.id,
+            text="<h2>Hi</h2><p>Welcome!</p>",
+            buttons=[[{"text": "Rules", "url": "https://t.me/rules"}]],
+        )
+        assert saved["welcome"]["enabled"] is True
+        assert saved["welcome"]["buttons"] == [[{"text": "Rules", "url": "https://t.me/rules"}]]
+        # У бота в тестах нет права на приветствия — ИИ узнаёт об этом из warnings
+        assert any("Welcome messages" in warning for warning in saved["warnings"])
+
+        # Кнопки проверяются схемой инструмента: javascript: и прочее — отказ
+        bad = await mcp_client.call_tool(
+            "set_channel_welcome",
+            {"channel_id": channel.id, "buttons": [[{"text": "Bad", "url": "javascript:alert(1)"}]]},
+        )
+        assert bad.is_error and "url" in bad.content[0].text

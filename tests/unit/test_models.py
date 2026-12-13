@@ -10,6 +10,7 @@ def test_metadata_has_mvp_tables():
         "channels",
         "channel_members",
         "channel_profiles",
+        "channel_welcomes",
         "posts",
         "post_events",
         "post_media",
@@ -24,7 +25,7 @@ def test_metadata_has_mvp_tables():
 def test_every_domain_table_is_tenant_scoped():
     # Принцип 1: сущности канала привязаны к channel_id, связи — к user_id
     tables = Base.metadata.tables
-    for name in ("channel_members", "channel_profiles", "posts"):
+    for name in ("channel_members", "channel_profiles", "channel_welcomes", "posts"):
         assert "channel_id" in tables[name].c, name
     assert "user_id" in tables["channel_members"].c
     # Загрузки медиа принадлежат автору, медиа поста — посту
