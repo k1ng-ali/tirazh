@@ -2,6 +2,8 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.enums.post_format import FormatPreferenceEnum
+
 
 class ClockOut(BaseModel):
     """Текущее время: ИИ не знает, который час (SPEC 1.1, принцип 7)."""
@@ -36,6 +38,7 @@ class ChannelProfileIn(BaseModel):
     hashtags: list[str] | None = None
     rules: str | None = Field(default=None, max_length=4000)
     examples: list[str] | None = None
+    preferred_format: FormatPreferenceEnum | None = None
 
 
 class ChannelProfileOut(BaseModel):
@@ -46,6 +49,7 @@ class ChannelProfileOut(BaseModel):
     hashtags: list[str] = Field(default_factory=list)
     rules: str | None = None
     examples: list[str] = Field(default_factory=list)
+    preferred_format: FormatPreferenceEnum = FormatPreferenceEnum.auto
 
     model_config = ConfigDict(from_attributes=True)
 

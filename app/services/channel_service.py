@@ -160,7 +160,8 @@ class ChannelService:
         if not values:
             raise InvalidInputError(
                 "Nothing to update",
-                hint="Pass at least one of: language, tone, rubrics, hashtags, rules, examples.",
+                hint="Pass at least one of: language, tone, rubrics, hashtags, rules, examples, "
+                "preferred_format.",
             )
         profile = await self.profile_repo.upsert(channel_id=channel.id, values=values)
         await self.db.commit()

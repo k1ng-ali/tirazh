@@ -27,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import ConflictError, InvalidInputError, NotFoundError, StalePreviewError
 from app.enums.post_event_type import PostEventTypeEnum as E
+from app.enums.post_format import FormatPreferenceEnum
 from app.enums.post_format import PostFormatEnum as F
 from app.enums.post_source import PostSourceEnum
 from app.enums.post_status import PostStatusEnum as S
@@ -36,11 +37,13 @@ from app.models.post import Post
 from app.models.user import User
 from app.policy.channel_policy import ChannelPolicy
 from app.policy.quota import QuotaService
+from app.repositories.channel_profile_repo import ChannelProfileRepository
 from app.repositories.post_event_repo import PostEventRepository
 from app.repositories.post_repo import PostRepository
 from app.repositories.user_repo import UserRepository
 from app.schemas.media import MediaIn, MediaOut
 from app.schemas.post import DraftCreateIn, DraftUpdateIn, PostOut, PostWithWarningsOut, RecentPostOut
+from app.services.format_hints import format_hints
 from app.services.media_upload_service import MediaUploadService
 from app.services.post_state import ensure_editable, ensure_transition
 from app.services.preview_service import PreviewService, remember_file_ids
@@ -120,6 +123,7 @@ class PostService:
         self.repo = PostRepository(db=db)
         self.event_repo = PostEventRepository(db=db)
         self.user_repo = UserRepository(db=db)
+        self.profile_repo = ChannelProfileRepository(db=db)
         self.uploads = MediaUploadService(db=db)
         self.policy = ChannelPolicy(db=db, tg=tg)
         self.quota = QuotaService(db=db)
@@ -133,6 +137,7 @@ class PostService:
         await self.quota.check_create_draft(user)
 
         content = await self._content(user, payload.format, payload.text, payload.media, current=[])
+        content.warnings += await self._format_hints(channel, payload.format, payload.text)
         publish_at = validate_publish_at(payload.publish_at)
         media_bytes = await self._fetch_media(content.media) if payload.format == F.text else None
 
@@ -168,6 +173,8 @@ class PostService:
         content = await self._content(
             user, post_format, text, payload.media if payload.media_changed else None, current
         )
+        if payload.text is not None:
+            content.warnings += await self._format_hints(channel, post_format, payload.text)
         media_changed = _media_key(content.media) != _media_key(post.media)
 
         changes: dict[str, object] = {}
@@ -445,6 +452,12 @@ class PostService:
                 media = resolved
         formatted = validate_post_content(text, _media_spec(media))
         return _Content(html=formatted.html, media=media, warnings=formatted.warnings)
+
+    async def _format_hints(self, channel: Channel, post_format: F, text: str) -> list[str]:
+        """Подсказка ИИ про text/rich: по предпочтению канала и по виду самого поста."""
+        profile = await self.profile_repo.get_by_channel(channel.id)
+        preferred = FormatPreferenceEnum(profile.preferred_format) if profile else FormatPreferenceEnum.auto
+        return format_hints(post_format, preferred, text)
 
     async def _rich_media(
         self, user: User, refs: list[RichMediaRef], reuse: list[PostMedia]

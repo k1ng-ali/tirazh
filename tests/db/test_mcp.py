@@ -177,6 +177,35 @@ async def test_profile_update_and_get(owner):
         profile = await call(mcp_client, "get_channel_profile", channel_id=channel.id)
         assert profile["profile"]["hashtags"] == ["#dev"]
         assert "now_utc" in profile["clock"]
+        assert profile["profile"]["preferred_format"] == "auto"
+
+
+async def test_format_hints_in_warnings(owner):
+    _, channel = owner
+    async with Client(mcp) as mcp_client:
+        listed = await call(mcp_client, "create_draft", channel_id=channel.id, text="Plan:\n1. a\n2. b\n3. c")
+        assert any('format="rich"' in warning for warning in listed["warnings"])
+
+        await call(mcp_client, "update_channel_profile", channel_id=channel.id, preferred_format="rich")
+        profile = await call(mcp_client, "get_channel_profile", channel_id=channel.id)
+        assert profile["profile"]["preferred_format"] == "rich"
+
+        short = await call(mcp_client, "create_draft", channel_id=channel.id, text="Hello")
+        assert any("prefers rich" in warning for warning in short["warnings"])
+        # Пост уже в rich — подсказка пропадает
+        switched = await call(
+            mcp_client, "update_draft", post_id=short["post"]["id"], format="rich", text="<p>Hello</p>"
+        )
+        assert not any("prefer" in warning for warning in switched["warnings"])
+
+
+async def test_rich_guide_is_in_tool_schema(owner):
+    async with Client(mcp) as mcp_client:
+        tools = {tool.name: tool for tool in (await mcp_client.list_tools()).tools}
+        create = tools["create_draft"]
+        assert 'format="rich"' in create.description
+        format_help = create.input_schema["properties"]["format"]
+        assert "<details>" in str(format_help) and "<tg-collage>" in str(format_help)
 
 
 async def test_domain_error_has_message_and_hint(owner):

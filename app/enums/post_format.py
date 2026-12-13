@@ -8,3 +8,12 @@ class PostFormatEnum(str, Enum):
     text = "text"
     # Rich Message (sendRichMessage): Rich HTML, до 32 768 символов, до 50 медиа
     rich = "rich"
+
+
+class FormatPreferenceEnum(str, Enum):
+    """Какой формат постов предпочитает канал (профиль канала)."""
+
+    # ИИ выбирает сам по содержанию поста
+    auto = "auto"
+    text = "text"
+    rich = "rich"
